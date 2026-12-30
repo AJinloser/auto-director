@@ -73,6 +73,8 @@ export const DEFAULT_SETTINGS = {
     loreCooldownEpisodes: 2,
 
     // Auto-Run & Director config
+    plotMode: 'epic_conflict', // 'epic_conflict' | 'slow_erosion' | 'instant_contrast' | 'world_showcase' | 'collector_odyssey' | 'asymmetric_taboo' | 'custom'
+    customPlotModePrompt: '',
     autoRunMode: 'pure_novel', // 'pure_novel' | 'auto_user' | 'co_create'
     targetEpisodes: 1,
     targetBeatsPerEpisode: 5,

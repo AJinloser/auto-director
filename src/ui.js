@@ -24,6 +24,7 @@ import {
     upsertCustomStylePreset,
 } from './style-engine.js';
 import { illustrateFloor, planFloorStoryboard } from './storyboard-nai.js';
+import { CUSTOM_PLOT_MODE_ID, listPlotModes, resolvePlotModeConfig } from './plot-modes.js';
 
 let _drawerEl = null;
 let _activeTab = 'director';
@@ -149,6 +150,8 @@ export async function renderDrawer() {
 
 function renderDirectorTab(el, settings, state) {
     const ep = state.currentEpisode;
+    const plotModes = listPlotModes();
+    const activeMode = resolvePlotModeConfig(settings);
     const beatsHtml = ep?.beats?.length
         ? ep.beats.map((b, i) => {
             const cls = i < ep.beatIndex ? 'done' : i === ep.beatIndex ? 'current' : 'pending';
@@ -168,8 +171,16 @@ function renderDirectorTab(el, settings, state) {
 
     el.innerHTML = `
         <div class="ad-section">
-            <label class="ad-label">初始方向 / 许愿提示（可选，留空则完全自由原创）</label>
-            <textarea id="ad-wish" class="ad-textarea" rows="2" placeholder="例如：从某座浮空学院的新生资格考核切入，先立威再暗涌翻盘...">${esc(state.initialWish)}</textarea>
+            <label class="ad-label">剧情导演模式（按章节随时切换）</label>
+            <select id="ad-plot-mode" class="ad-select">
+                ${plotModes.map((m) => `<option value="${esc(m.id)}" ${settings.plotMode === m.id ? 'selected' : ''}>${esc(m.name)}（${esc(m.shortTag)}）</option>`).join('')}
+            </select>
+            <p class="ad-small">${esc(activeMode.description)}</p>
+            ${settings.plotMode === CUSTOM_PLOT_MODE_ID ? `
+            <label class="ad-label">自定义导演范式规则（叙事驱动、选调偏好与节奏结构）</label>
+            <textarea id="ad-custom-plot-mode" class="ad-textarea" rows="4" placeholder="例如：轻松日常喜剧路线，侧重探索学院社团秘密与角色间的误会反差...">${esc(settings.customPlotModePrompt)}</textarea>` : ''}
+            <label class="ad-label">初始方向 / 许愿提示（可选，留空则完全按所选剧情模式自由原创）</label>
+            <textarea id="ad-wish" class="ad-textarea" rows="2" placeholder="例如：从某座浮空学院的新生资格考核切入，或留空完全由导演发挥...">${esc(state.initialWish)}</textarea>
             <div class="ad-row">
                 <label>推进模式
                     <select id="ad-run-mode" class="ad-select">
@@ -195,12 +206,23 @@ function renderDirectorTab(el, settings, state) {
             <p class="ad-small">${esc(state.volumeBlueprint.macro_arc || '')}</p>
         </div>` : ''}
         <div class="ad-section">
-            <h4>当前章剧本：${esc(ep?.episode_title || '未启动')}</h4>
+            <h4>当前章剧本：${esc(ep?.episode_title || '未启动')} ${ep?.plot_mode_name ? `<span class="ad-badge">${esc(ep.plot_mode_name)}</span>` : ''}</h4>
             ${ep ? `<p class="ad-small"><b>选调世界书：</b>${esc((ep.selected_lore_ids || []).join('、') || '无')}</p>
-            <p class="ad-small"><b>创新构思：</b>${esc(ep.episode_premise || '')}</p>` : ''}
+            <p class="ad-small"><b>创新构思：</b>${esc(ep.episode_premise || '')}</p>
+            ${ep.gameplay_expansion_notes ? `<p class="ad-small"><b>玩法与生态扩展：</b>${esc(ep.gameplay_expansion_notes)}</p>` : ''}` : ''}
             <div class="ad-beats-list">${beatsHtml}</div>
         </div>
     `;
+
+    el.querySelector('#ad-plot-mode')?.addEventListener('change', (e) => {
+        settings.plotMode = e.target.value;
+        saveSettings();
+        renderDrawer();
+    });
+    el.querySelector('#ad-custom-plot-mode')?.addEventListener('change', (e) => {
+        settings.customPlotModePrompt = e.target.value;
+        saveSettings();
+    });
 
     el.querySelector('#ad-wish')?.addEventListener('change', (e) => {
         state.initialWish = e.target.value;

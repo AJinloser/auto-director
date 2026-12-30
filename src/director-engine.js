@@ -9,6 +9,7 @@ import { callLLM, detectRefusalOrTruncation, parseJsonFromLLM } from './llm-clie
 import {
     buildStaticLorePrompt,
     ensureWorldbookIndex,
+    formatCuratedCatalogText,
     getWorldbookView,
 } from './worldbook-curator.js';
 import {
@@ -25,6 +26,7 @@ import {
     buildWriterBeatCard,
 } from './prompts.js';
 import { detectMacroPresence, locatePromptAnchors } from './preset-compat.js';
+import { resolvePlotModeConfig } from './plot-modes.js';
 
 let _cachedWorldbookView = null;
 let _autoRunStopRequested = false;
@@ -117,6 +119,7 @@ export function getRenderedPromptBlocks() {
 
     let directorBlock = '';
     if (ep && beat) {
+        const plotModeConfig = resolvePlotModeConfig(settings, ep.plot_mode_id || null);
         directorBlock = buildWriterBeatCard({
             episode: ep,
             beat,
@@ -125,6 +128,7 @@ export function getRenderedPromptBlocks() {
             livingDossier: state.livingDossier,
             autoRunMode: settings.autoRunMode,
             initialWish: state.initialWish,
+            plotModeConfig,
         });
     } else if (state.livingDossier) {
         directorBlock = `### 【AutoDirector 幕后活世界档案】\n${state.livingDossier}`;
@@ -213,10 +217,11 @@ export async function handleChatCompletionPromptReady(eventData, promptManagerRe
  * Plan a brand-new Episode (Volume Blueprint update + Cross-Dimensional Lore Curation + 5-8 Beat Script)
  * via Frontier Creative model (called ONCE per Episode).
  */
-export async function planNextEpisode({ userInterruptNote = '', onProgress = null } = {}) {
+export async function planNextEpisode({ plotMode = null, userInterruptNote = '', onProgress = null } = {}) {
     const ctx = getSTContext();
     const settings = getSettings();
     const state = getChatState();
+    const plotModeConfig = resolvePlotModeConfig(settings, plotMode);
 
     emitStatus({ phase: 'indexing', message: '正在检查/构建世界书 L1 语义索引...' });
     const wbView = await refreshWorldbookView(false, onProgress);
@@ -239,13 +244,21 @@ export async function planNextEpisode({ userInterruptNote = '', onProgress = nul
     const lastMsg = visibleMsgs[visibleMsgs.length - 1];
     const recentProseExcerpt = lastMsg ? String(lastMsg.mes).slice(-1400) : '';
 
+    const shuffledCatalogText = formatCuratedCatalogText({
+        curatedEntries: wbView.curatedEntries,
+        loreCooldowns: state.loreCooldowns || {},
+        currentEpisodeNumber: nextEpNum,
+        shuffle: true,
+    });
+
     const prompt = buildDirectorPlanPrompt({
         episodeNumber: nextEpNum,
         targetBeats: Number(settings.targetBeatsPerEpisode || 5),
+        plotModeConfig,
         initialWish: state.initialWish,
         charSummary,
         foundationSummary,
-        l1CatalogText: wbView.curatedCatalogText,
+        l1CatalogText: shuffledCatalogText,
         volumeBlueprint: state.volumeBlueprint,
         memoryChronicle: buildMemoryChroniclePrompt(state),
         livingDossier: state.livingDossier,
@@ -254,7 +267,7 @@ export async function planNextEpisode({ userInterruptNote = '', onProgress = nul
         userInterruptNote,
     });
 
-    emitStatus({ phase: 'planning', message: `正在由前沿导演模型策划第 ${nextEpNum} 章多拍剧本与世界书选调...` });
+    emitStatus({ phase: 'planning', message: `正在以【${plotModeConfig.name}】模式策划第 ${nextEpNum} 章剧本与世界书选调...` });
     const res = await callLLM('director', [
         { role: 'system', content: prompt.system },
         { role: 'user', content: prompt.user },
@@ -297,11 +310,14 @@ export async function planNextEpisode({ userInterruptNote = '', onProgress = nul
     state.episodeNumber = nextEpNum;
     state.currentEpisode = {
         number: nextEpNum,
+        plot_mode_id: plotModeConfig.id,
+        plot_mode_name: plotModeConfig.name,
         episode_title: String(parsed.episode_title || `第 ${nextEpNum} 章`),
         episode_premise: String(parsed.episode_premise || ''),
         world_impact_goal: String(parsed.world_impact_goal || ''),
         selected_lore_ids: resolvedLoreIds,
         lore_combination_notes: String(parsed.lore_combination_notes || ''),
+        gameplay_expansion_notes: String(parsed.gameplay_expansion_notes || ''),
         beats: parsed.beats.map((b, i) => ({
             beat_number: b.beat_number || i + 1,
             beat_title: String(b.beat_title || `第 ${i + 1} 拍`),

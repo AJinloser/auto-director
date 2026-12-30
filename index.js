@@ -31,6 +31,7 @@ import {
     renderStoryboardPanel,
 } from './src/storyboard-nai.js';
 import { initAutoDirectorUI, renderDrawer, toggleDrawer } from './src/ui.js';
+import { getPlotMode, listPlotModes } from './src/plot-modes.js';
 
 let _promptManagerRef = null;
 
@@ -163,12 +164,14 @@ async function bootstrap() {
 
     // Expose clean programmatic API on window for console debugging & automated E2E verification
     window.AutoDirector = {
-        version: '1.0.0',
+        version: '1.1.0',
         getSettings,
         saveSettings,
         getChatState,
         saveChatState,
         resetChatState,
+        listPlotModes,
+        getPlotMode,
         refreshWorldbookView,
         planNextEpisode,
         replanFromInterrupt,

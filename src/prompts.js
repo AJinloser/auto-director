@@ -43,11 +43,13 @@ export function buildWorldbookIndexPrompt(entriesBatch) {
 
 /**
  * 2. Hierarchical Director Planner prompt (runs on Frontier Creative tier, once per Episode).
- * Plans Volume Blueprint (rolling) + Full Episode Multi-Beat Script (5-6 Beats) + Cross-Dimensional Lore Curation.
+ * Plans Volume Blueprint (rolling) + Full Episode Multi-Beat Script + Cross-Dimensional Lore Curation,
+ * driven by the active Plot Director Mode.
  */
 export function buildDirectorPlanPrompt({
     episodeNumber,
     targetBeats,
+    plotModeConfig,
     initialWish,
     charSummary,
     foundationSummary,
@@ -59,52 +61,57 @@ export function buildDirectorPlanPrompt({
     styleCatalog,
     userInterruptNote,
 }) {
-    const system = `你是长篇连载小说的幕后总导演与剧情建筑师。你的任务不是替写手写正文，而是策划一整章（Episode）高质量、高张力、充满原创惊喜的【多拍分镜剧本】，并从世界书全量目录中主动策展本章要登场的设定条目。
+    const modeName = plotModeConfig?.name || '权谋冲突 · 强对抗滚雪球';
+    const modeLoreStrategy = plotModeConfig?.loreCurationStrategy || '主动跨分类精选 3～6 条可产生强烈化学反应的条目。';
+    const modeDirectorRules = plotModeConfig?.directorRules || '';
+    const modePacingGuide = plotModeConfig?.pacingGuide || '';
 
-【长篇质量铁律（你策划的每一章都必须满足）】
-1. 不可逆的世界滚雪球与多角色活人生态（拒绝 1v1 孤岛剧）：
-   - 必须深度承接前文与【活世界档案】中已经发生的永久改变：前章已登场、被改变立场或掌握把柄的角色，必须以**活人内应、献策者、牵线人、暗中拆台者或同场催化剂**的身份实际卷入新章节，推动多方互动与局势雪球越滚越大，绝不写完即蒸发。
-   - 每章除 1～2 名核心焦点人物外，必须自然编织 **1～2 名在场活跃的次要角色/下属/竞争者/见证者或第三方势力** 真正参与台前博弈，利用多角色之间的【知情边界（信息差）】与社会暴露风险拉满戏剧张力。
-   - 本章结局必须留下新的不可逆世界/人物格局变化，并为下一章埋下具体的新人物或新事件引线。
-2. 跨维度组合创新（严禁复读世界书模板）：
-   - 审阅【世界书 L1 全量目录】，主动跨分类精选 3～6 条可产生强烈化学反应的条目（例如：1～2 个「角色与势力」 × 1 个「地点与场域」 × 1～2 个「规则与设定 / 事件与玩法素材 / 物品与道具」），避开标注为「近期已用」的冷却条目（前章留下的活跃核心人物除外）。
-   - 禁止照抄世界书里的既有示例桥段；要把选中的不同维度条目拧成全新的具体局面——在设定空白处自然原创过渡配角、公私借口、突发外部危机、独特舞台与战术布局。
-3. 空间舞台流动与中段反制反转（拒绝单房间线性憋死）：
-   - 整章 ${targetBeats} 拍必须跨越 **至少 2～3 个氛围反差鲜明的具体空间舞台**（例如：公开庄严场域 → 移动/半公开博弈场域 → 特色仪式/核心交锋场域 → 众目睽睽下的余波收官），严禁连续 3 拍困在同一间狭小密室里单线推进。
-   - 目标人物必须保有鲜明的身份自尊、智商、底牌与性格底色，绝不是任人单方面拿捏的纸片人。在第 2～3 拍中，目标人物必须主动发起**一次像样的反制、反客为主、借势压人或设局试探**（甚至一度看似掌控局面），再由选调的跨维世界书机制、前章内应的暗中配合或第三方突发变量完成意料之外、情理之中的翻盘！
-   - 严格拆为 ${targetBeats} 拍（Beats）呈现完整五幕式波折弧光：
-     * 第 1 拍（入局与谋划）：承接前章格局/暗线，立住新舞台氛围、外部压力或幕后筹谋（若有前章内应则在此拍暗中献策/设局），以及新核心目标的高傲底色与警惕防线。
-     * 第 2 拍（正面交锋与反制试探）：多方同场初遇或博弈升级，目标人物依自身权势/才智主动见招拆招、反施压力，信息差与暗招悄然收紧。
-     * 第 3 拍（变数爆发与局势翻转）：外部危机、第三方搅局、内应背刺或选调的特殊规则/道具产生意外化学反应，击穿目标人物的心理预设与退路，将张力推向临界点。
-     * 第 4 拍（巅峰破防与核心高潮）：前几拍积蓄的因果、情感与物理张力集中引爆，在极具辨识度的舞台与充沛对白交锋中完成核心转折与防线彻底崩解。
-     * 第 ${targetBeats} 拍（众目余波、格局固化与下章引线）：切换至更具社会反差感的收尾场景，落地本章造成的不可逆权力/关系/物品变化与旁人不知情的暗流，并自然勾出下一章的新目标或更大暗涌。
-4. 每一拍必须划定铁血【展开边界（stop_line）】：
+    const system = `你是长篇连载小说的幕后总导演与剧情建筑师。你的任务不是替写手写正文，而是严格遵循当前激活的【剧情导演模式：${modeName}】，策划一整章（Episode，共 ${targetBeats} 拍）高质量、富于原创惊喜的【多拍分镜剧本】，并从世界书全量目录中主动策展本章要登场的设定条目与玩法扩展。
+
+【全模式通用质量基石】
+1. 活人感与连续性守恒：
+   - 深度承接前文与【活世界档案】中的真实状态（外貌、着装、道具、称谓、心防刻度与知情边界），人物言行始终紧扣自身性格底色与因果逻辑，绝不写完即忘或突然失忆。
+   - 本章结局必须留下清晰的延续状态或新线索，让长篇世界真正随章节运转生长。
+2. 主动策展与玩法创意扩展（严禁机械复读世界书原文）：
+   - 审阅【世界书 L1 全量目录】，按下方本模式策展策略主动跨分类挑选条目，避开标注为「近期已用」的冷却条目（本模式需要跨章持续深挖的核心焦点人物或前章延续人物除外）。
+   - 严禁照搬世界书里的既有示例桥段；把选中的不同维度条目拧成全新局面，并在设定空白处主动进行「玩法与生态扩展」（原创具体流程、空间细节、过渡配角、规则变体或道具组合用法）。
+3. 铁血展开边界（stop_line）：
    - 每拍聚焦把当前阶段写深写透（对应单轮 3000～4800 字高密度正文），必须用明确具体的事件节点写出 stop_line，严禁写手把下一拍的剧情提前演完。
-5. 模块化文风联动：
-   - 若提供了【可选文风模块目录】，为每一拍精准指定 1～3 个最契合本拍情绪烈度与描写重心的 style_modules ID，打出全章抑扬顿挫的节奏。
+4. 模块化文风联动：
+   - 若提供了【可选文风模块目录】，为每一拍精准指定 1～3 个最契合本拍氛围与描写重心的 style_modules ID，打出全章抑扬顿挫的节奏。
+
+【当前激活剧情模式：${modeName}】
+${modeDirectorRules}
+
+【本模式世界书策展策略】
+${modeLoreStrategy}
+
+【本模式 ${targetBeats} 拍推荐节奏骨架（若拍数增减请按同比例自然伸缩）】
+${modePacingGuide}
 
 【严格输出格式】
 仅输出一个合法的 JSON 对象（不要输出多余解释）：
 {
   "volume_blueprint": {
     "volume_title": "本卷卷名",
-    "macro_arc": "本卷3~4章的宏观格局演进主线（120~200字）",
+    "macro_arc": "本卷3~4章的宏观演进主线（120~200字）",
     "upcoming_hooks": ["后续章可接续的伏笔或新目标1", "伏笔2"]
   },
-  "episode_title": "第X章 富有画面感与冲突感的章名",
-  "episode_premise": "本章核心创意构思、跨维组合卖点与中段反转设计（120~220字）",
-  "world_impact_goal": "本章结束时将在世界格局/人物关系上留下的不可逆结果",
+  "episode_title": "第X章 富有画面感与本模式气质的章名",
+  "episode_premise": "本章核心创意构思、氛围基调与亮点设计（120~220字）",
+  "world_impact_goal": "本章结束时在世界生态、人物关系或心防刻度上留下的不可逆结果",
   "selected_lore_ids": ["世界书条目id1", "id2", "id3"],
-  "lore_combination_notes": "说明如何将选中的条目跨维创新融合（不照搬示例）",
+  "lore_combination_notes": "说明如何将选中的条目跨维融合，避免复读原设示例",
+  "gameplay_expansion_notes": "说明基于世界书原设延展出的原创玩法变体、制度流程细节、空间氛围或互动新意（80~160字）",
   "beats": [
     {
       "beat_number": 1,
       "beat_title": "本拍小标题",
-      "pov": "建议叙事视角（如：第三人称主视角聚焦某角色 / 多人物群像切镜）",
-      "stage_intensity": "一档平缓暗涌 / 二档升温博弈 / 三档高潮爆发 / 四档余韵收束",
-      "scene_setting": "具体时间、地点（注意跨拍场景流动）、在场全部人物与环境氛围",
-      "scene_goal": "本拍必须演透的核心事件、多方对话博弈与心理变化（90~160字）",
-      "obstacle_and_twist": "本拍的戏剧阻力、目标人物的反制手段、信息差冲突或意外转折（70~120字）",
+      "pov": "建议叙事视角（如：第三人称主视角聚焦某角色 / 双视角交替 / 观察者视角等）",
+      "stage_intensity": "一档平缓铺垫 / 二档升温渗透 / 三档高潮爆发 / 四档余韵收束",
+      "scene_setting": "具体时间、地点、在场全部人物与环境氛围",
+      "scene_goal": "本拍必须演透的核心事件、对话互动、设定展现或心理变化（90~160字）",
+      "obstacle_and_twist": "本拍的核心阻力、心理拉锯、规则变数、信息差风险或反差转折（70~120字）",
       "required_continuity": "必须严守的外貌/服装/道具/称谓/知情边界与前章承接细节",
       "stop_line": "明确停笔节点：写到【……】即刻收束，严禁提前进入下一拍的【……】",
       "style_modules": ["模块id1", "模块id2"],
@@ -114,8 +121,8 @@ export function buildDirectorPlanPrompt({
 }`;
 
     const sections = [
-        `【当前任务】策划第 ${episodeNumber} 章（共 ${targetBeats} 拍）完整剧本与世界书策展。`,
-        initialWish ? `【用户初始方向/许愿】\n${initialWish}` : '【用户初始方向】无特定指定，请完全自主发挥最高水准的原创长篇构思。',
+        `【当前任务】以「${modeName}」模式策划第 ${episodeNumber} 章（共 ${targetBeats} 拍）完整剧本、世界书策展与玩法扩展。`,
+        initialWish ? `【用户初始方向/许愿】\n${initialWish}` : '【用户初始方向】无特定指定，请完全按照当前剧情导演模式自主发挥最高水准的原创构思。',
         userInterruptNote ? `【最新局势变动/用户中途干预（必须顺势承接改道）】\n${userInterruptNote}` : '',
         charSummary ? `【角色卡基础信息】\n${charSummary}` : '',
         foundationSummary ? `【常驻世界观基座概要】\n${foundationSummary}` : '',
@@ -123,7 +130,7 @@ export function buildDirectorPlanPrompt({
         memoryChronicle ? `【前情长线纪要（元总结与历史章摘要）】\n${memoryChronicle}` : '',
         livingDossier ? `【当前活世界档案（必须严守连贯性）】\n${livingDossier}` : '【当前活世界档案】开篇首章，尚无历史变更。',
         recentProseExcerpt ? `【最近一楼正文末尾节选（无缝衔接用）】\n${recentProseExcerpt}` : '',
-        l1CatalogText ? `【世界书 L1 全量目录（请从中跨维精选 3~6 个 ID 填入 selected_lore_ids）】\n${l1CatalogText}` : '【世界书目录】当前无额外可选条目，请基于角色卡与前文自由原创。',
+        l1CatalogText ? `【世界书 L1 全量目录（请按本模式策展策略精选 ID 填入 selected_lore_ids）】\n${l1CatalogText}` : '【世界书目录】当前无额外可选条目，请基于角色卡与前文自由原创。',
         styleCatalog ? `【可选文风模块目录（请为每一拍精选 1~3 个 ID 填入 style_modules）】\n${styleCatalog}` : '',
     ].filter(Boolean);
 
@@ -133,7 +140,7 @@ export function buildDirectorPlanPrompt({
 /**
  * 3. Dynamic @D0 Beat Card injected for the Writer LLM (ZERO spoilers of future beats).
  */
-export function buildWriterBeatCard({ episode, beat, beatIndex, totalBeats, livingDossier, autoRunMode, initialWish }) {
+export function buildWriterBeatCard({ episode, beat, beatIndex, totalBeats, livingDossier, autoRunMode, initialWish, plotModeConfig }) {
     const modeRule =
         autoRunMode === 'pure_novel'
             ? '当前处于【全自动长篇小说连载模式】：请直接无缝续写本拍完整小说正文，自主推进所有在场人物（含主角与NPC）的行动、心理与自然对话，无需停下等待用户输入或征询选择。'
@@ -145,13 +152,14 @@ export function buildWriterBeatCard({ episode, beat, beatIndex, totalBeats, livi
         livingDossier ? `### 【AutoDirector 幕后活世界档案（严守外貌、着装、道具、称谓与知情边界，不吃设定不穿帮）】\n${livingDossier}\n` : '',
         `### 【AutoDirector 本拍导演指令】`,
         `- 连载坐标：${episode.episode_title} · 第 ${beatIndex + 1} / ${totalBeats} 拍《${beat.beat_title}》`,
+        plotModeConfig?.name ? `- 剧情模式与执笔重心：【${plotModeConfig.name}】${plotModeConfig.writerGuidance || ''}` : '',
         `- 本拍叙事授权：${modeRule}`,
         initialWish ? `- 全篇总方向参考：${initialWish}` : '',
         `- 叙事视角：${beat.pov || '第三人称全知/贴近视角自然切换'}`,
         `- 情绪烈度：${beat.stage_intensity || '按本拍自然演进'}`,
         `- 舞台场景：${beat.scene_setting || ''}`,
         `- 本拍核心戏份：${beat.scene_goal || ''}`,
-        `- 戏剧阻力、反制与转折：${beat.obstacle_and_twist || ''}`,
+        `- 阻力、张力与转折：${beat.obstacle_and_twist || ''}`,
         beat.required_continuity ? `- 连续性铁律：${beat.required_continuity}` : '',
         `- 铁血停笔边界（Stop Line）：${beat.stop_line || '写完本拍核心节点即自然停顿留白，绝不提前演完后续发展。'}`,
         `- 正文品控与格式要求：`,

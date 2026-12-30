@@ -255,6 +255,65 @@ export async function ensureWorldbookIndex({ forceRebuild = false, onProgress = 
     return { entries, indexMap, isLightweight };
 }
 
+function shuffleArray(arr) {
+    const out = arr.slice();
+    for (let i = out.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [out[i], out[j]] = [out[j], out[i]];
+    }
+    return out;
+}
+
+/**
+ * Format curated L1 entries into a compact category-grouped catalog for the Director.
+ * Shuffles non-cooldown entries within each category when shuffle=true to eliminate LLM primacy bias
+ * on large worldbooks, while placing recently-used cooldown entries at the bottom of each category.
+ */
+export function formatCuratedCatalogText({
+    curatedEntries,
+    loreCooldowns = {},
+    currentEpisodeNumber = 1,
+    shuffle = false,
+} = {}) {
+    const settings = getSettings();
+    const cdWindow = settings.loreCooldownEpisodes || 2;
+    const byCat = new Map();
+    for (const cat of LORE_CATEGORIES) byCat.set(cat, []);
+    for (const item of curatedEntries || []) {
+        const cat = item.rec?.category || '规则与设定';
+        if (!byCat.has(cat)) byCat.set(cat, []);
+        byCat.get(cat).push(item);
+    }
+
+    const lines = [];
+    for (const [cat, list] of byCat.entries()) {
+        if (!list.length || cat === '风格与写作指令') continue;
+        const fresh = [];
+        const cooled = [];
+        for (const item of list) {
+            const cd = loreCooldowns[item.entry.key];
+            if (cd && currentEpisodeNumber - cd.lastEpisode <= cdWindow) {
+                cooled.push(item);
+            } else {
+                fresh.push(item);
+            }
+        }
+        const ordered = [...(shuffle ? shuffleArray(fresh) : fresh), ...cooled];
+        lines.push(`### 【${cat}】（${ordered.length}条）`);
+        for (const { entry, rec } of ordered) {
+            const cd = loreCooldowns[entry.key];
+            let cdTag = '';
+            if (cd && currentEpisodeNumber - cd.lastEpisode <= cdWindow) {
+                cdTag = ` [近期已用:第${cd.lastEpisode}章]`;
+            } else if (cd && cd.useCount > 0) {
+                cdTag = ` [曾用${cd.useCount}次]`;
+            }
+            lines.push(`- [${entry.key}] ${rec?.title || entry.comment}：${rec?.summary || ''}${cdTag}`);
+        }
+    }
+    return lines.join('\n');
+}
+
 /**
  * Assemble:
  * - foundationEntries: always injected in static prefix
@@ -283,30 +342,12 @@ export async function getWorldbookView({ loreCooldowns = {}, currentEpisodeNumbe
         }
     }
 
-    // Group curated L1 catalog by universal category
-    const byCat = new Map();
-    for (const cat of LORE_CATEGORIES) byCat.set(cat, []);
-    for (const item of curatedEntries) {
-        const cat = item.rec?.category || '规则与设定';
-        if (!byCat.has(cat)) byCat.set(cat, []);
-        byCat.get(cat).push(item);
-    }
-
-    const lines = [];
-    for (const [cat, list] of byCat.entries()) {
-        if (!list.length || cat === '风格与写作指令') continue;
-        lines.push(`### 【${cat}】（${list.length}条）`);
-        for (const { entry, rec } of list) {
-            const cd = loreCooldowns[entry.key];
-            let cdTag = '';
-            if (cd && currentEpisodeNumber - cd.lastEpisode <= (settings.loreCooldownEpisodes || 2)) {
-                cdTag = ` [近期已用:第${cd.lastEpisode}章]`;
-            } else if (cd && cd.useCount > 0) {
-                cdTag = ` [曾用${cd.useCount}次]`;
-            }
-            lines.push(`- [${entry.key}] ${rec?.title || entry.comment}：${rec?.summary || ''}${cdTag}`);
-        }
-    }
+    const curatedCatalogText = formatCuratedCatalogText({
+        curatedEntries,
+        loreCooldowns,
+        currentEpisodeNumber,
+        shuffle: false,
+    });
 
     return {
         entries,
@@ -316,7 +357,7 @@ export async function getWorldbookView({ loreCooldowns = {}, currentEpisodeNumbe
         curatedEntries,
         isolatedStyleEntries,
         entryByKey,
-        curatedCatalogText: lines.join('\n'),
+        curatedCatalogText,
     };
 }
 
