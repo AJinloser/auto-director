@@ -1,0 +1,12 @@
+{
+  "display_name": "AutoDirector 全自动叙事导演",
+  "loading_order": 100,
+  "requires": [],
+  "optional": [],
+  "js": "index.js",
+  "css": "style.css",
+  "author": "AutoDirector",
+  "version": "1.0.0",
+  "homePage": "https://github.com/AJinloser/auto-director",
+  "auto_update": false
+}
