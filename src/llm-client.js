@@ -1,6 +1,7 @@
 import { getChatState, getSettings, getSTContext } from './storage.js';
 import { extractPresetSkeleton } from './preset-compat.js';
 import { parseCustomHeaders } from './text-utils.js';
+import { logEvent } from './logger.js';
 
 const REFUSAL_PATTERNS = [
     /^(?:I(?:'m| am)\s+sorry|Sorry),?\s+(?:but\s+)?I\s+(?:can(?:'t|not)|am\s+unable\s+to)/i,
@@ -177,18 +178,20 @@ function recordCallDiagnostic(entry) {
     }
 }
 
-/**
- * Unified LLM call routed by cognitive slot ('director' | 'storyboard' | 'indexer' | 'settler' | 'summarizer').
- * Fast-fail on non-transient HTTP or refusal errors so bugs/jailbreak drops are immediately visible and actionable.
- */
-export async function callLLM(slotName, messages, { signal = null, temperature = null, maxTokens = null } = {}) {
+const UTILITY_SLOTS = new Set(['indexer', 'settler', 'summarizer']);
+
+function isNonRetryableError(err) {
+    if (!err) return false;
+    if (err.name === 'AbortError') return true;
+    const msg = String(err.message || err);
+    if (/HTTP\s+(?:400|401|403|404)\b/.test(msg)) return true;
+    if (msg.includes('直连模式配置不完整')) return true;
+    return false;
+}
+
+async function executeSingleLLMCall(slotName, finalMessages, { tierName, profile, temp, maxTok, signal, customHeaders }) {
     const ctx = getSTContext();
-    const { tierName, profile } = resolveSlotProfile(slotName);
-    const finalMessages = wrapWithPresetSkeleton(messages, slotName);
-    const temp = temperature ?? Number(profile.temperature ?? 0.7);
-    const maxTok = maxTokens ?? Number(profile.maxTokens ?? 4096);
     const startedAt = Date.now();
-    const customHeaders = parseCustomHeaders(profile.customHeaders);
 
     if (profile.mode === 'st_pipeline') {
         const oai = ctx.chatCompletionSettings || {};
@@ -354,4 +357,41 @@ export async function callLLM(slotName, messages, { signal = null, temperature =
         });
         throw err;
     }
+}
+
+/**
+ * Unified LLM call routed by cognitive slot ('director' | 'storyboard' | 'indexer' | 'settler' | 'summarizer').
+ * Utility sub-model slots automatically retry up to 2 times on transient/empty/refusal errors;
+ * deterministic auth/config errors fast-fail immediately.
+ */
+export async function callLLM(slotName, messages, { signal = null, temperature = null, maxTokens = null, retries = null } = {}) {
+    const { tierName, profile } = resolveSlotProfile(slotName);
+    const finalMessages = wrapWithPresetSkeleton(messages, slotName);
+    const temp = temperature ?? Number(profile.temperature ?? 0.7);
+    const maxTok = maxTokens ?? Number(profile.maxTokens ?? 4096);
+    const customHeaders = parseCustomHeaders(profile.customHeaders);
+
+    const maxRetries = retries ?? (UTILITY_SLOTS.has(slotName) ? 2 : 0);
+    let lastErr = null;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        try {
+            return await executeSingleLLMCall(slotName, finalMessages, {
+                tierName,
+                profile,
+                temp,
+                maxTok,
+                signal,
+                customHeaders,
+            });
+        } catch (err) {
+            lastErr = err;
+            if (attempt >= maxRetries || isNonRetryableError(err)) {
+                logEvent('error', slotName, `LLM 调用失败: ${err.message}`, err);
+                throw err;
+            }
+            logEvent('warn', slotName, `第 ${attempt + 1} 次调用失败，准备重试 (${attempt + 1}/${maxRetries}): ${err.message}`);
+            await new Promise((r) => setTimeout(r, 1200 * (attempt + 1)));
+        }
+    }
+    throw lastErr;
 }

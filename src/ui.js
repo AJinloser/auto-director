@@ -35,6 +35,12 @@ import {
     STORYBOARD_PROMPT_VERSION,
 } from './constants.js';
 import {
+    buildDiagnosticsReport,
+    clearLogs,
+    emitStatus,
+    getLogs,
+} from './logger.js';
+import {
     deleteOrResetArtStylePreset,
     getActiveArtStylePreset,
     getBuiltinArtStyleById,
@@ -78,7 +84,9 @@ function updateFabCapsule() {
         return;
     }
     const ep = state?.currentEpisode;
-    const isBusy = Boolean(state?.running) || ['indexing', 'planning', 'planning_volume', 'writing', 'settling', 'summarizing', 'meta_summarizing', 'illustrating'].includes(_statusPhase);
+    const isBusy = Boolean(state?.running) || ['indexing', 'planning', 'planning_volume', 'writing', 'settling', 'summarizing', 'meta_summarizing', 'illustrating', 'retrying'].includes(_statusPhase);
+    const isError = _statusPhase === 'error';
+    const isWarn = _statusPhase === 'warn';
     const phaseMap = {
         indexing: '索引中',
         planning: '策划中',
@@ -89,11 +97,17 @@ function updateFabCapsule() {
         meta_summarizing: '折叠中',
         illustrating: '出图中',
         retrying: '重试中',
+        warn: '有告警',
+        error: '出错',
+        stopped: '已暂停',
+        paused_cocreate: '待确认',
     };
     const chapPart = ep ? `第${ep.number || 1}章 ${Math.min((ep.sectionIndex || 0) + (ep.completed ? 0 : 1), ep.sections?.length || 1)}/${ep.sections?.length || 1}节` : '导演';
     const stateLabel = phaseMap[_statusPhase] || (state?.running ? '连载中' : '就绪');
 
     _fabEl.classList.toggle('is-busy', isBusy);
+    _fabEl.classList.toggle('is-error', isError);
+    _fabEl.classList.toggle('is-warn', isWarn);
     _fabEl.innerHTML = `
         <span class="ad-fab-dot"></span>
         <span class="ad-fab-text">🎬 ${esc(chapPart)} · ${esc(stateLabel)}</span>
@@ -166,7 +180,7 @@ export function initAutoDirectorUI() {
         const badge = _drawerEl?.querySelector('.ad-status-bar');
         if (badge) badge.textContent = _statusText;
         updateFabCapsule();
-        if (['planned', 'episode_done', 'idle', 'stopped'].includes(st.phase) && !_drawerEl.classList.contains('ad-hidden')) {
+        if (['planned', 'section_done', 'illustrated', 'episode_done', 'idle', 'stopped', 'warn', 'error'].includes(st.phase) && !_drawerEl.classList.contains('ad-hidden')) {
             renderDrawer();
         }
     });
@@ -472,12 +486,18 @@ function renderDirectorTab(el, settings, state) {
             alert(`章细纲策划失败：${err.message}`);
         }
     });
-    el.querySelector('#ad-btn-onesec')?.addEventListener('click', async () => {
+    el.querySelector('#ad-btn-onesec')?.addEventListener('click', async (ev) => {
+        const btn = ev.currentTarget;
+        if (btn.disabled) return;
+        btn.disabled = true;
         try {
             await runSingleSection({ onStoryboardHook: (f) => illustrateFloor(f) });
             renderDrawer();
         } catch (err) {
             alert(`执笔失败：${err.message}`);
+            renderDrawer();
+        } finally {
+            btn.disabled = false;
         }
     });
     el.querySelector('#ad-btn-autorun')?.addEventListener('click', async () => {
@@ -926,31 +946,49 @@ function renderStoryboardTab(el, settings, state) {
         renderDrawer();
     });
 
-    el.querySelector('#ad-sb-plan-only')?.addEventListener('click', async () => {
+    el.querySelector('#ad-sb-plan-only')?.addEventListener('click', async (ev) => {
+        const btn = ev.currentTarget;
+        if (btn.disabled) return;
+        btn.disabled = true;
         try {
             const rec = await planFloorStoryboard(lastFloor);
             renderDrawer();
             alert(`分镜策划完成，共 ${rec.panels.length} 张：\n` + rec.panels.map((p, i) => `${i + 1}. ${p.caption} (${p.size})`).join('\n'));
         } catch (err) {
             alert(`分镜规划失败：${err.message}`);
+            renderDrawer();
+        } finally {
+            btn.disabled = false;
         }
     });
-    el.querySelector('#ad-sb-run-last')?.addEventListener('click', async () => {
+    el.querySelector('#ad-sb-run-last')?.addEventListener('click', async (ev) => {
+        const btn = ev.currentTarget;
+        if (btn.disabled) return;
+        btn.disabled = true;
         try {
             const rec = await illustrateFloor(lastFloor, { force: true, renderImages: true });
             renderDrawer();
             alert(`第 ${lastFloor} 楼已完成 ${rec.panels.length} 张 NovelAI v5 插图渲染（画风：${activeStyle?.name || '默认'}）！`);
         } catch (err) {
             alert(`出图失败：${err.message}`);
+            renderDrawer();
+        } finally {
+            btn.disabled = false;
         }
     });
-    el.querySelector('#ad-sb-rerender-style')?.addEventListener('click', async () => {
+    el.querySelector('#ad-sb-rerender-style')?.addEventListener('click', async (ev) => {
+        const btn = ev.currentTarget;
+        if (btn.disabled) return;
+        btn.disabled = true;
         try {
             const rec = await rerenderFloorWithCurrentStyle(lastFloor);
             renderDrawer();
             alert(`已复用原分镜并以「${activeStyle?.name || '默认'}」重绘 ${rec.panels.length} 张插图！`);
         } catch (err) {
             alert(`重绘失败：${err.message}`);
+            renderDrawer();
+        } finally {
+            btn.disabled = false;
         }
     });
     el.querySelectorAll('.ad-sb-render-one').forEach((btn) => {
@@ -960,6 +998,7 @@ function renderStoryboardTab(el, settings, state) {
             btn.textContent = '绘制中...';
             try {
                 await renderStoryboardPanel(lastFloor, pid);
+                emitStatus({ phase: 'illustrated', message: `第 ${lastFloor} 楼单张插图绘制完成` });
                 renderDrawer();
             } catch (err) {
                 alert(`单张绘制失败：${err.message}`);
@@ -977,6 +1016,8 @@ function renderModelsTab(el, settings, state) {
     const blocks = getRenderedPromptBlocks();
     const staticPreview = [blocks.lore, blocks.memory, blocks.staticStyle].filter(Boolean).join('\n\n');
     const dynamicPreview = [blocks.dynamicStyle, blocks.director].filter(Boolean).join('\n\n');
+    const logs = getLogs();
+    const recentLogs = logs.slice(-40).reverse();
 
     el.innerHTML = `
         <div class="ad-section">
@@ -1026,11 +1067,24 @@ function renderModelsTab(el, settings, state) {
                 </div>
             </details>
             <details class="ad-details">
-                <summary class="ad-details-sum"><span>后台调用记录（最近 ${traces.length} 条）与落点诊断</span></summary>
+                <summary class="ad-details-sum"><span>诊断日志与状态追踪（共 ${logs.length} 条｜调用记录 ${traces.length} 条）</span></summary>
                 <div class="ad-subblock">
+                    <div class="ad-btn-group">
+                        <button type="button" class="ad-btn primary" id="ad-log-export">📥 导出诊断日志 JSON</button>
+                        <button type="button" class="ad-btn" id="ad-log-copy">📋 复制日志（已自动脱敏）</button>
+                        <button type="button" class="ad-btn" id="ad-log-clear">🗑️ 清空日志</button>
+                    </div>
+                    <div class="ad-label">运行事件与报错日志（最新在前，不含任何 API Key）</div>
+                    <div class="ad-log-list">
+                        ${recentLogs.length
+                            ? recentLogs.map((l) => `<div class="ad-log-item ad-log-${esc(l.level)}">[${esc(l.ts.slice(11, 19))}] [${esc(l.scope)}] ${esc(l.message)}</div>`).join('')
+                            : '<div class="ad-empty">暂无运行日志</div>'}
+                    </div>
+                    <div class="ad-label">后台模型调用记录（最近 ${traces.length} 条）</div>
                     ${traces.length
                         ? traces.map((t) => `<div class="ad-small">• [${esc(t.slot)}/${esc(t.mode)}] ${esc(t.model || '主模型')} — ${t.ok ? `✅ ${t.ms}ms (${t.outChars}字)` : `❌ ${t.ms}ms · ${esc(t.error)}`}</div>`).join('')
                         : '<div class="ad-empty">暂无后台调用记录</div>'}
+                    <div class="ad-label">最近一次正文注入落点诊断</div>
                     <pre class="ad-pre">${esc(diag ? JSON.stringify(diag, null, 2) : '尚未触发正文注入诊断')}</pre>
                 </div>
             </details>
@@ -1050,4 +1104,41 @@ function renderModelsTab(el, settings, state) {
     el.querySelector('#ad-reuse-preset')?.addEventListener('change', (e) => { settings.reusePresetSkeleton = e.target.checked; saveSettings(); });
     el.querySelector('#ad-s-role')?.addEventListener('change', (e) => { settings.staticRole = e.target.value; saveSettings(); });
     el.querySelector('#ad-d-role')?.addEventListener('change', (e) => { settings.dynamicRole = e.target.value; saveSettings(); });
+
+    const makeReportJson = () => JSON.stringify(buildDiagnosticsReport({
+        version: window.AutoDirector?.version || '1.4.2',
+        settings,
+        state,
+        chatLength: (getSTContext().chat || []).length,
+    }), null, 2);
+
+    el.querySelector('#ad-log-export')?.addEventListener('click', () => {
+        const jsonText = makeReportJson();
+        const blob = new Blob([jsonText], { type: 'application/json;charset=utf-8' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+        a.download = `autodirector-diagnostics-${stamp}.json`;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    });
+    el.querySelector('#ad-log-copy')?.addEventListener('click', async () => {
+        const jsonText = makeReportJson();
+        try {
+            await navigator.clipboard.writeText(jsonText);
+            alert('已复制脱敏诊断日志到剪贴板，直接粘贴发送即可排查。');
+        } catch {
+            const ta = document.createElement('textarea');
+            ta.value = jsonText;
+            document.body.appendChild(ta);
+            ta.select();
+            document.execCommand('copy');
+            ta.remove();
+            alert('已复制脱敏诊断日志到剪贴板，直接粘贴发送即可排查。');
+        }
+    });
+    el.querySelector('#ad-log-clear')?.addEventListener('click', () => {
+        clearLogs();
+        renderDrawer();
+    });
 }

@@ -3,6 +3,7 @@ import { getActiveArtStylePreset } from './presets/art-styles.js';
 import { getChatState, getSettings, getSTContext, idbGet, idbPut, saveChatState, simpleHash } from './storage.js';
 import { callLLM, parseJsonFromLLM } from './llm-client.js';
 import { extractCleanProse } from './text-utils.js';
+import { emitStatus, logEvent } from './logger.js';
 
 /**
  * Minimal, dependency-free ZIP extractor supporting Stored (method 0) and Deflate (method 8 via browser DecompressionStream).
@@ -411,12 +412,20 @@ export async function planFloorStoryboard(floorIndex) {
         `【本楼完整小说正文（共 ${prose.length} 字）】\n${prose}`,
     ].filter(Boolean);
 
-    const res = await callLLM('storyboard', [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userSections.join('\n\n') },
-    ]);
-
-    const parsed = parseJsonFromLLM(res.text);
+    emitStatus({ phase: 'illustrating', message: `正在为第 ${floorIndex} 楼规划多分镜...` });
+    let res;
+    let parsed;
+    try {
+        res = await callLLM('storyboard', [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userSections.join('\n\n') },
+        ]);
+        parsed = parseJsonFromLLM(res.text);
+    } catch (err) {
+        logEvent('error', 'storyboard', `第 ${floorIndex} 楼分镜规划失败: ${err.message}`, err);
+        emitStatus({ phase: 'error', message: `第 ${floorIndex} 楼分镜规划失败：${err.message}` });
+        throw err;
+    }
     applyCharacterDnaUpdates(state, parsed?.character_dna_updates);
 
     const rawPanels = Array.isArray(parsed?.panels) ? parsed.panels : [];
@@ -458,6 +467,8 @@ export async function planFloorStoryboard(floorIndex) {
         updatedAt: Date.now(),
     };
     await saveChatState(true);
+    logEvent('info', 'storyboard', `第 ${floorIndex} 楼分镜规划完成，共 ${panels.length} 张`);
+    emitStatus({ phase: 'illustrated', message: `第 ${floorIndex} 楼分镜规划完成（${panels.length} 张）` });
     return state.illustrations[floorIndex];
 }
 
@@ -472,6 +483,11 @@ export async function renderStoryboardPanel(floorIndex, panelId) {
 
     panel.status = 'generating';
     panel.error = '';
+    const idx = record.panels.indexOf(panel);
+    emitStatus({
+        phase: 'illustrating',
+        message: `正在绘制第 ${floorIndex} 楼第 ${idx + 1}/${record.panels.length} 张插图《${panel.caption}》...`,
+    });
     try {
         const img = await generateNovelAIv5Image(panel);
         const imageKey = `img_${floorIndex}_${panel.id}`;
@@ -493,11 +509,14 @@ export async function renderStoryboardPanel(floorIndex, panelId) {
         panel.stylePresetName = img.stylePresetName;
         await saveChatState(true);
         await mountFloorIllustrationsInDOM(floorIndex);
+        logEvent('info', 'storyboard', `第 ${floorIndex} 楼第 ${idx + 1}/${record.panels.length} 张绘制完成 (${img.width}x${img.height}, ${img.stylePresetName})`);
         return panel;
     } catch (err) {
         panel.status = 'error';
         panel.error = err.message;
         await saveChatState(true);
+        logEvent('error', 'storyboard', `第 ${floorIndex} 楼第 ${idx + 1} 张绘制失败: ${err.message}`, err);
+        emitStatus({ phase: 'error', message: `第 ${floorIndex} 楼插图绘制失败：${err.message}` });
         throw err;
     }
 }
@@ -524,6 +543,10 @@ export async function illustrateFloor(floorIndex, { force = false, renderImages 
     }
 
     await mountFloorIllustrationsInDOM(floorIndex);
+    emitStatus({
+        phase: 'illustrated',
+        message: `第 ${floorIndex} 楼已完成 ${record.panels.length} 张插图渲染`,
+    });
     return record;
 }
 

@@ -38,6 +38,43 @@
     box-shadow: 0 0 8px #f5b642;
 }
 
+.ad-fab-btn.is-warn .ad-fab-dot {
+    background: #f08c2e;
+    box-shadow: 0 0 6px #f08c2e;
+}
+
+.ad-fab-btn.is-error .ad-fab-dot {
+    background: #e5484d;
+    box-shadow: 0 0 8px #e5484d;
+}
+
+.ad-log-list {
+    max-height: 220px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 6px;
+    border-radius: 6px;
+    background: rgba(0, 0, 0, 0.35);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11px;
+    line-height: 1.4;
+}
+
+.ad-log-item {
+    word-break: break-word;
+    color: #cfd8ec;
+}
+
+.ad-log-warn {
+    color: #f5c26b;
+}
+
+.ad-log-error {
+    color: #ff8a8f;
+}
+
 .ad-fab-stop {
     margin-left: 2px;
     padding: 1px 6px;

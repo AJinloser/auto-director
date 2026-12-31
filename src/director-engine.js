@@ -9,6 +9,9 @@ import {
 } from './storage.js';
 import { callLLM, detectRefusalOrTruncation, parseJsonFromLLM } from './llm-client.js';
 import { extractCleanProse } from './text-utils.js';
+import { emitStatus, logEvent, onStatusChange } from './logger.js';
+
+export { onStatusChange };
 import {
     buildExplorationSpotlightText,
     buildStaticLorePrompt,
@@ -37,25 +40,9 @@ let _cachedWorldbookView = null;
 let _autoRunStopRequested = false;
 let _internalSectionRunning = false;
 let _manualSettling = false;
-let _statusListeners = new Set();
 
 export function isInternalSectionRunning() {
     return _internalSectionRunning;
-}
-
-export function onStatusChange(fn) {
-    _statusListeners.add(fn);
-    return () => _statusListeners.delete(fn);
-}
-
-function emitStatus(statusObj) {
-    for (const fn of _statusListeners) {
-        try {
-            fn(statusObj);
-        } catch (err) {
-            console.warn('[AutoDirector] status listener error:', err);
-        }
-    }
 }
 
 export function requestStopAutoRun() {
@@ -70,15 +57,34 @@ export function invalidateWorldbookCache() {
 }
 
 export async function refreshWorldbookView(forceRebuild = false, onProgress = null) {
-    if (forceRebuild) {
-        await ensureWorldbookIndex({ forceRebuild: true, onProgress });
+    const wrappedProgress = (p) => {
+        if (p?.phase === 'indexing' && p.totalBatches) {
+            emitStatus({
+                phase: 'indexing',
+                message: `正在构建世界书 L1 索引（批次 ${p.currentBatch}/${p.totalBatches}）...`,
+            });
+        }
+        onProgress?.(p);
+    };
+    try {
+        if (forceRebuild) {
+            emitStatus({ phase: 'indexing', message: '正在全量重建世界书 L1 语义索引...' });
+            await ensureWorldbookIndex({ forceRebuild: true, onProgress: wrappedProgress });
+        }
+        const state = getChatState();
+        _cachedWorldbookView = await getWorldbookView({
+            loreCooldowns: state.loreCooldowns || {},
+            currentEpisodeNumber: (state.episodeNumber || 0) + 1,
+        });
+        if (forceRebuild) {
+            emitStatus({ phase: 'idle', message: `世界书 L1 索引完成（共 ${_cachedWorldbookView.entries.length} 条）` });
+        }
+        return _cachedWorldbookView;
+    } catch (err) {
+        logEvent('error', 'worldbook', `世界书索引/刷新失败: ${err.message}`, err);
+        emitStatus({ phase: 'error', message: `世界书索引失败：${err.message}` });
+        throw err;
     }
-    const state = getChatState();
-    _cachedWorldbookView = await getWorldbookView({
-        loreCooldowns: state.loreCooldowns || {},
-        currentEpisodeNumber: (state.episodeNumber || 0) + 1,
-    });
-    return _cachedWorldbookView;
 }
 
 export function getCachedWorldbookView() {
@@ -226,7 +232,7 @@ export async function handleChatCompletionPromptReady(eventData, promptManagerRe
         try {
             await refreshWorldbookView(false);
         } catch (err) {
-            console.warn('[AutoDirector] Lazy worldbook view refresh failed:', err);
+            logEvent('warn', 'prompt', `世界书延迟刷新失败: ${err.message}`);
         }
     }
 
@@ -329,14 +335,21 @@ export async function planVolumeOutline({ overrides = {}, userInterruptNote = ''
         message: `正在规划【${framework.displayLabel}】${framework.scale.id === 'short_medium' ? '全篇大纲' : `第 ${nextVolNum} 卷大纲`}...`,
     });
 
-    const res = await callLLM('director', [
-        { role: 'system', content: prompt.system },
-        { role: 'user', content: prompt.user },
-    ]);
-
-    const parsed = parseJsonFromLLM(res.text);
-    if (!parsed || !Array.isArray(parsed.chapter_roadmap) || parsed.chapter_roadmap.length === 0) {
-        throw new Error(`[AutoDirector] 导演返回卷大纲缺少 chapter_roadmap: ${res.text.slice(0, 300)}`);
+    let res;
+    let parsed;
+    try {
+        res = await callLLM('director', [
+            { role: 'system', content: prompt.system },
+            { role: 'user', content: prompt.user },
+        ]);
+        parsed = parseJsonFromLLM(res.text);
+        if (!parsed || !Array.isArray(parsed.chapter_roadmap) || parsed.chapter_roadmap.length === 0) {
+            throw new Error(`[AutoDirector] 导演返回卷大纲缺少 chapter_roadmap: ${res.text.slice(0, 300)}`);
+        }
+    } catch (err) {
+        logEvent('error', 'director', `卷大纲策划失败: ${err.message}`, err);
+        emitStatus({ phase: 'error', message: `卷大纲策划失败：${err.message}` });
+        throw err;
     }
 
     const focusIds = resolveLoreIdList(parsed.lore_anchor_plan?.focus_lore_ids || [], wbView, 12);
@@ -476,14 +489,21 @@ export async function planChapterOutline({
         message: `正在撰写第 ${nextEpNum} 章《章细纲》与世界书精准选调（${framework.displayLabel}）...`,
     });
 
-    const res = await callLLM('director', [
-        { role: 'system', content: prompt.system },
-        { role: 'user', content: prompt.user },
-    ]);
-
-    const parsed = parseJsonFromLLM(res.text);
-    if (!parsed || !Array.isArray(parsed.sections) || parsed.sections.length === 0) {
-        throw new Error(`[AutoDirector] 导演返回章细纲缺少 sections 数组: ${res.text.slice(0, 300)}`);
+    let res;
+    let parsed;
+    try {
+        res = await callLLM('director', [
+            { role: 'system', content: prompt.system },
+            { role: 'user', content: prompt.user },
+        ]);
+        parsed = parseJsonFromLLM(res.text);
+        if (!parsed || !Array.isArray(parsed.sections) || parsed.sections.length === 0) {
+            throw new Error(`[AutoDirector] 导演返回章细纲缺少 sections 数组: ${res.text.slice(0, 300)}`);
+        }
+    } catch (err) {
+        logEvent('error', 'director', `第 ${nextEpNum} 章细纲策划失败: ${err.message}`, err);
+        emitStatus({ phase: 'error', message: `第 ${nextEpNum} 章细纲策划失败：${err.message}` });
+        throw err;
     }
 
     const resolvedLoreIds = resolveLoreIdList(parsed.selected_lore_ids || [], wbView, maxSelectedLore);
@@ -534,6 +554,7 @@ export async function planChapterOutline({
             auto_user_action: String(s.auto_user_action || ''),
         })),
         sectionIndex: 0,
+        lastAdvancedFloor: -1,
         startFloor: (ctx.chat || []).length,
         completed: false,
     };
@@ -591,7 +612,7 @@ export async function handleUserManualInterrupt(userText) {
  * Update Living Text Dossier from the latest generated floor (Utility tier).
  * Cleans CoT/status tags first so only real story prose enters the dossier.
  */
-export async function updateLivingDossierFromFloor(floorIndex) {
+export async function updateLivingDossierFromFloor(floorIndex, { sectionNumber = null, totalSections = null } = {}) {
     const ctx = getSTContext();
     const state = getChatState();
     const msg = ctx.chat?.[floorIndex];
@@ -601,22 +622,31 @@ export async function updateLivingDossierFromFloor(floorIndex) {
     if (!cleanProse) return state.livingDossier;
 
     const ep = state.currentEpisode;
+    const resolvedTotal = totalSections ?? (ep?.sections?.length || 1);
+    const resolvedSecNum = sectionNumber ?? Math.min(resolvedTotal, (ep?.sectionIndex ?? 0) + 1);
     const prompt = buildDossierUpdatePrompt({
         previousDossier: state.livingDossier,
         latestProse: cleanProse,
         chapterTitle: ep?.chapter_title || '',
-        sectionNumber: (ep?.sectionIndex ?? 0) + 1,
-        totalSections: ep?.sections?.length || 1,
+        sectionNumber: resolvedSecNum,
+        totalSections: resolvedTotal,
     });
 
     emitStatus({ phase: 'settling', message: `正在更新第 ${floorIndex} 楼活世界档案...` });
-    const res = await callLLM('settler', [
-        { role: 'system', content: prompt.system },
-        { role: 'user', content: prompt.user },
-    ]);
+    let trimmed = '';
+    for (let attempt = 0; attempt <= 2; attempt++) {
+        const res = await callLLM('settler', [
+            { role: 'system', content: prompt.system },
+            { role: 'user', content: prompt.user },
+        ]);
+        trimmed = String(res.text || '').trim();
+        if (trimmed.length > 40) break;
+        if (attempt < 2) {
+            logEvent('warn', 'settler', `第 ${floorIndex} 楼活档案输出过短 (${trimmed.length}字)，重试 (${attempt + 1}/2)`);
+        }
+    }
 
-    if (res.text && res.text.length > 40) {
-        const trimmed = res.text.trim();
+    if (trimmed.length > 40) {
         if (trimmed.length <= 2800) {
             state.livingDossier = trimmed;
         } else {
@@ -638,7 +668,7 @@ export async function updateLivingDossierFromFloor(floorIndex) {
  */
 export async function handleManualChatFloorSettled(floorIndex, { onStoryboardHook = null } = {}) {
     const settings = getSettings();
-    if (!settings.enabled || !settings.manualChatAutoSettle) return { settled: false, reason: 'disabled' };
+    if (!settings.enabled) return { settled: false, reason: 'disabled' };
     if (_internalSectionRunning || _manualSettling) return { settled: false, reason: 'busy' };
 
     const ctx = getSTContext();
@@ -657,32 +687,68 @@ export async function handleManualChatFloorSettled(floorIndex, { onStoryboardHoo
 
     _manualSettling = true;
     try {
-        await updateLivingDossierFromFloor(floorIndex);
-        if (state.pendingUserSteerNote) {
-            state.pendingUserSteerNote = '';
+        // Advance section pointer immediately once a brand-new floor lands (guarded by lastAdvancedFloor against double-advance on swipe/regen)
+        const ep = state.currentEpisode;
+        let completedSecNum = null;
+        if (
+            ep &&
+            !ep.completed &&
+            Array.isArray(ep.sections) &&
+            ep.sectionIndex < ep.sections.length &&
+            floorIndex > (ep.lastAdvancedFloor ?? -1)
+        ) {
+            completedSecNum = ep.sectionIndex + 1;
+            ep.sectionIndex += 1;
+            ep.lastAdvancedFloor = floorIndex;
+            if (state.pendingUserSteerNote) {
+                state.pendingUserSteerNote = '';
+            }
+            await saveChatState(true);
+            emitStatus({
+                phase: 'section_done',
+                message: `已完成《${ep.chapter_title}》第 ${completedSecNum}/${ep.sections.length} 节`,
+            });
         }
 
-        const ep = state.currentEpisode;
-        if (ep && !ep.completed && Array.isArray(ep.sections) && ep.sectionIndex < ep.sections.length) {
-            ep.sectionIndex += 1;
-            if (ep.sectionIndex >= ep.sections.length) {
+        if (settings.manualChatAutoSettle) {
+            try {
+                await updateLivingDossierFromFloor(floorIndex, {
+                    sectionNumber: completedSecNum ?? Math.max(1, ep?.sectionIndex || 1),
+                    totalSections: ep?.sections?.length || 1,
+                });
+            } catch (err) {
+                logEvent('error', 'settler', `手聊第 ${floorIndex} 楼活档案更新失败: ${err.message}`, err);
+                emitStatus({ phase: 'warn', message: `第 ${floorIndex} 楼活档案更新失败（节拍已推进）：${err.message}` });
+            }
+        } else {
+            state.lastSettledFloor = floorIndex;
+            state.lastSettledSwipe = swipeId;
+            state.lastSettledHash = proseHash;
+        }
+
+        if (ep && !ep.completed && Array.isArray(ep.sections) && ep.sectionIndex >= ep.sections.length) {
+            try {
                 await finalizeEpisodeAndFoldMemory();
+            } catch (err) {
+                logEvent('error', 'summarizer', `手聊本章摘要归档失败: ${err.message}`, err);
+                emitStatus({ phase: 'warn', message: `本章摘要归档失败：${err.message}` });
             }
         }
 
-        if (settings.storyboard?.enabled && settings.storyboard?.autoTriggerAfterBeat && typeof onStoryboardHook === 'function') {
+        if (settings.manualChatAutoSettle && settings.storyboard?.enabled && settings.storyboard?.autoTriggerAfterBeat && typeof onStoryboardHook === 'function') {
             try {
                 emitStatus({ phase: 'illustrating', message: `正在为第 ${floorIndex} 楼生成多分镜与 NovelAI v5 配图...` });
-                await onStoryboardHook(floorIndex);
+                const rec = await onStoryboardHook(floorIndex);
+                emitStatus({ phase: 'illustrated', message: `第 ${floorIndex} 楼已完成 ${rec?.panels?.length || 0} 张插图渲染` });
             } catch (err) {
-                console.error('[AutoDirector] Manual-turn storyboard failed:', err);
+                logEvent('error', 'storyboard', `手聊第 ${floorIndex} 楼生图失败: ${err.message}`, err);
                 emitStatus({ phase: 'warn', message: `第 ${floorIndex} 楼生图失败（已保留正文）：${err.message}` });
             }
         }
 
         captureFloorSnapshot(floorIndex, swipeId);
         await saveChatState(true);
-        emitStatus({ phase: 'idle', message: `已自动结算第 ${floorIndex} 楼活档案` });
+        emitStatus({ phase: 'idle', message: `已结算第 ${floorIndex} 楼` });
         return { settled: true, floorIndex, proseHash };
     } finally {
         _manualSettling = false;
@@ -720,10 +786,17 @@ export async function finalizeEpisodeAndFoldMemory() {
         livingDossier: state.livingDossier,
     });
 
-    const res = await callLLM('summarizer', [
-        { role: 'system', content: prompt.system },
-        { role: 'user', content: prompt.user },
-    ]);
+    let res;
+    try {
+        res = await callLLM('summarizer', [
+            { role: 'system', content: prompt.system },
+            { role: 'user', content: prompt.user },
+        ]);
+    } catch (err) {
+        logEvent('error', 'summarizer', `章节叶摘要生成失败: ${err.message}`, err);
+        emitStatus({ phase: 'error', message: `章节摘要生成失败：${err.message}` });
+        throw err;
+    }
 
     const leaf = {
         episodeNumber: ep.number,
@@ -900,6 +973,9 @@ async function triggerSingleWriterFloor(autoUserText = null) {
  * Execute one Section end-to-end.
  */
 export async function runSingleSection({ onProgress = null, onStoryboardHook = null } = {}) {
+    if (_internalSectionRunning) {
+        throw new Error('当前节正在生成或结算中，请稍候完成后再点击。');
+    }
     const settings = getSettings();
     const state = getChatState();
 
@@ -951,46 +1027,78 @@ export async function runSingleSection({ onProgress = null, onStoryboardHook = n
             }
         }
 
+        // Advance & persist section pointer IMMEDIATELY once prose floor lands so downstream dossier/image errors can NEVER stall sectionIndex!
         state.turnCount = (state.turnCount || 0) + 1;
         state.pendingUserSteerNote = '';
+        ep.sectionIndex = secIdx + 1;
+        ep.lastAdvancedFloor = floorIndex;
+        const cleanProse = extractCleanProse(message?.mes || '');
+        const swipeId = message?.swipe_id || 0;
+        await saveChatState(true);
+        emitStatus({
+            phase: 'section_done',
+            message: `已完成《${ep.chapter_title}》第 ${secIdx + 1}/${ep.sections.length} 节`,
+        });
 
         const interval = Math.max(1, Number(settings.dossierUpdateInterval || 1));
         const isLastSection = secIdx >= ep.sections.length - 1;
         if (isLastSection || state.turnCount % interval === 0) {
-            await updateLivingDossierFromFloor(floorIndex);
+            try {
+                await updateLivingDossierFromFloor(floorIndex, {
+                    sectionNumber: secIdx + 1,
+                    totalSections: ep.sections.length,
+                });
+            } catch (err) {
+                logEvent('error', 'settler', `第 ${floorIndex} 楼活档案更新失败: ${err.message}`, err);
+                state.lastSettledFloor = floorIndex;
+                state.lastSettledSwipe = swipeId;
+                state.lastSettledHash = simpleHash(cleanProse);
+                emitStatus({ phase: 'warn', message: `第 ${floorIndex} 楼活档案更新失败（已进入下一节）：${err.message}` });
+            }
         } else {
             state.lastSettledFloor = floorIndex;
-            state.lastSettledSwipe = message?.swipe_id || 0;
-            state.lastSettledHash = simpleHash(extractCleanProse(message?.mes || ''));
+            state.lastSettledSwipe = swipeId;
+            state.lastSettledHash = simpleHash(cleanProse);
         }
 
         if (settings.storyboard?.enabled && settings.storyboard?.autoTriggerAfterBeat && typeof onStoryboardHook === 'function') {
             try {
                 emitStatus({ phase: 'illustrating', message: `正在为第 ${floorIndex} 楼生成多分镜与 NovelAI v5 配图...` });
-                await onStoryboardHook(floorIndex);
+                const rec = await onStoryboardHook(floorIndex);
+                emitStatus({ phase: 'illustrated', message: `第 ${floorIndex} 楼已完成 ${rec?.panels?.length || 0} 张插图渲染` });
             } catch (err) {
-                console.error('[AutoDirector] Auto storyboard failed:', err);
+                logEvent('error', 'storyboard', `第 ${floorIndex} 楼自动生图失败: ${err.message}`, err);
                 emitStatus({ phase: 'warn', message: `第 ${floorIndex} 楼生图失败（已保留正文）：${err.message}` });
             }
         }
 
-        ep.sectionIndex = secIdx + 1;
         let episodeSummary = null;
         if (ep.sectionIndex >= ep.sections.length) {
             episodeSummary = await finalizeEpisodeAndFoldMemory();
         }
 
-        captureFloorSnapshot(floorIndex, message?.swipe_id || 0);
+        captureFloorSnapshot(floorIndex, swipeId);
         await saveChatState(true);
+        if (!state.running) {
+            emitStatus({
+                phase: 'idle',
+                message: ep.completed
+                    ? `《${ep.chapter_title}》全章完结，准备进入下一章`
+                    : `已完成第 ${secIdx + 1}/${ep.sections.length} 节，下一节：${ep.sections[ep.sectionIndex]?.section_title || ''}`,
+            });
+        }
 
         return {
             floorIndex,
-            proseLength: extractCleanProse(message?.mes || '').length,
+            proseLength: cleanProse.length,
             sectionNumber: secIdx + 1,
             totalSections: ep.sections.length,
             episodeCompleted: ep.completed,
             episodeSummary,
         };
+    } catch (err) {
+        emitStatus({ phase: 'error', message: `执行中断：${err.message}` });
+        throw err;
     } finally {
         _internalSectionRunning = false;
     }
@@ -1019,6 +1127,7 @@ export async function startAutoRunLoop({ maxSections = null, maxBeats = null, ta
 
     emitStatus({ phase: 'running', message: `启动全自动连载（目标 ${epTarget} 章，上限 ${secCap} 节）` });
 
+    let loopFailed = false;
     try {
         while (!_autoRunStopRequested && sectionsRunNow < secCap && episodesCompletedNow < epTarget) {
             const secRes = await runSingleSection({ onProgress, onStoryboardHook });
@@ -1033,15 +1142,22 @@ export async function startAutoRunLoop({ maxSections = null, maxBeats = null, ta
                 }
             }
         }
+    } catch (err) {
+        loopFailed = true;
+        logEvent('error', 'autorun', `全自动连载中断: ${err.message}`, err);
+        emitStatus({ phase: 'error', message: `全自动连载中断：${err.message}` });
+        throw err;
     } finally {
         state.running = false;
         await saveChatState(true);
-        emitStatus({
-            phase: 'idle',
-            message: _autoRunStopRequested
-                ? `已暂停连载（本次共完成 ${sectionsRunNow} 节 / ${episodesCompletedNow} 章）`
-                : `连载任务完成（本次共完成 ${sectionsRunNow} 节 / ${episodesCompletedNow} 章）`,
-        });
+        if (!loopFailed) {
+            emitStatus({
+                phase: 'idle',
+                message: _autoRunStopRequested
+                    ? `已暂停连载（本次共完成 ${sectionsRunNow} 节 / ${episodesCompletedNow} 章）`
+                    : `连载任务完成（本次共完成 ${sectionsRunNow} 节 / ${episodesCompletedNow} 章）`,
+            });
+        }
     }
 
     return { sectionsRunNow, episodesCompletedNow, results };

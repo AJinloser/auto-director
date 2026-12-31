@@ -3,6 +3,7 @@ import { getSettings, getSTContext, idbGet, idbPut, simpleHash } from './storage
 import { callLLM, parseJsonFromLLM } from './llm-client.js';
 import { buildWorldbookIndexPrompt } from './prompts.js';
 import { stripEjsTemplates } from './text-utils.js';
+import { logEvent } from './logger.js';
 
 let _wiModule = null;
 async function getWorldInfoModule() {
@@ -10,7 +11,7 @@ async function getWorldInfoModule() {
     try {
         _wiModule = await import('../../../../world-info.js');
     } catch (err) {
-        console.warn('[AutoDirector] Could not import ../../../../world-info.js directly:', err);
+        logEvent('warn', 'worldbook', '无法直接导入 ../../../../world-info.js', err);
         _wiModule = {};
     }
     return _wiModule;
@@ -210,11 +211,23 @@ export async function ensureWorldbookIndex({ forceRebuild = false, onProgress = 
                 totalToIndex: toIndex.length,
             });
             const prompt = buildWorldbookIndexPrompt(batch);
-            const res = await callLLM('indexer', [
-                { role: 'system', content: prompt.system },
-                { role: 'user', content: prompt.user },
-            ]);
-            const parsed = parseJsonFromLLM(res.text);
+            let parsed = null;
+            for (let parseAttempt = 0; parseAttempt <= 2; parseAttempt++) {
+                const res = await callLLM('indexer', [
+                    { role: 'system', content: prompt.system },
+                    { role: 'user', content: prompt.user },
+                ]);
+                try {
+                    parsed = parseJsonFromLLM(res.text);
+                    break;
+                } catch (err) {
+                    if (parseAttempt >= 2) {
+                        logEvent('error', 'indexer', `批次 ${bIdx + 1}/${batches.length} JSON 解析失败且重试耗尽: ${err.message}`);
+                        throw err;
+                    }
+                    logEvent('warn', 'indexer', `批次 ${bIdx + 1}/${batches.length} JSON 解析失败，重试 (${parseAttempt + 1}/2): ${err.message}`);
+                }
+            }
             const items = Array.isArray(parsed?.items) ? parsed.items : [];
             const byId = new Map(items.map((it) => [String(it.id), it]));
 

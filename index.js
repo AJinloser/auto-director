@@ -30,6 +30,7 @@ import {
     updateLivingDossierFromFloor,
 } from './src/director-engine.js';
 import { extractCleanProse, stripEjsTemplates } from './src/text-utils.js';
+import { buildDiagnosticsReport, clearLogs, getLogs, logEvent } from './src/logger.js';
 import {
     buildNovelAIv5Payload,
     generateNovelAIv5Image,
@@ -87,7 +88,7 @@ async function bootstrap() {
             try {
                 await handleWorldInfoEntriesLoaded(payload);
             } catch (err) {
-                console.error('[AutoDirector] WORLDINFO_ENTRIES_LOADED error:', err);
+                logEvent('error', 'hook', `WORLDINFO_ENTRIES_LOADED 错误: ${err.message}`, err);
             }
         });
     }
@@ -97,7 +98,7 @@ async function bootstrap() {
             try {
                 await handleChatCompletionPromptReady(eventData, _promptManagerRef);
             } catch (err) {
-                console.error('[AutoDirector] CHAT_COMPLETION_PROMPT_READY error:', err);
+                logEvent('error', 'hook', `CHAT_COMPLETION_PROMPT_READY 错误: ${err.message}`, err);
             }
         });
     }
@@ -177,7 +178,7 @@ async function bootstrap() {
                     onStoryboardHook: (f) => illustrateFloor(f),
                 });
             } catch (err) {
-                console.error('[AutoDirector] Manual chat auto-settle failed:', err);
+                logEvent('error', 'manual', `手聊自动结算失败: ${err.message}`, err);
             }
         });
     }
@@ -196,7 +197,7 @@ async function bootstrap() {
             try {
                 await handleUserManualInterrupt(msg.mes);
             } catch (err) {
-                console.error('[AutoDirector] Manual interrupt handling error:', err);
+                logEvent('error', 'manual', `手聊插话处理失败: ${err.message}`, err);
             }
         });
     }
@@ -224,7 +225,7 @@ async function bootstrap() {
     }
 
     window.AutoDirector = {
-        version: '1.4.1',
+        version: '1.4.2',
         getSettings,
         saveSettings,
         getChatState,
@@ -262,10 +263,18 @@ async function bootstrap() {
         illustrateFloor,
         generateNovelAIv5Image,
         getRenderedPromptBlocks,
+        getLogs,
+        clearLogs,
+        exportDiagnostics: () => buildDiagnosticsReport({
+            version: '1.4.2',
+            settings: getSettings(),
+            state: getChatState(),
+            chatLength: (getSTContext().chat || []).length,
+        }),
         toggleDrawer,
     };
 
-    console.log('[AutoDirector] Extension v1.4.1 initialized cleanly.');
+    logEvent('info', 'boot', 'AutoDirector v1.4.2 initialized cleanly.');
 }
 
 (function init() {
