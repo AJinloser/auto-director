@@ -1,5 +1,14 @@
-import { EXT_ID, DB_NAME, DB_VERSION, DEFAULT_SETTINGS, createEmptyChatState } from './constants.js';
+import {
+    EXT_ID,
+    DB_NAME,
+    DB_VERSION,
+    DEFAULT_SETTINGS,
+    DEFAULT_STORYBOARD_DIRECTOR_PROMPT,
+    STORYBOARD_PROMPT_VERSION,
+    createEmptyChatState,
+} from './constants.js';
 import { migrateLegacyPlotSettings } from './plot-framework.js';
+import { DEFAULT_ART_STYLE_ID, upsertCustomArtStylePreset } from './presets/art-styles.js';
 
 let _dbPromise = null;
 
@@ -109,6 +118,37 @@ export function getSTContext() {
     return SillyTavern.getContext();
 }
 
+function migrateStoryboardSettings(cur) {
+    const sb = cur?.storyboard;
+    if (!sb || typeof sb !== 'object') return;
+
+    if (!sb.directorPromptCustomized && Number(sb.promptVersion || 1) < STORYBOARD_PROMPT_VERSION) {
+        sb.directorPrompt = DEFAULT_STORYBOARD_DIRECTOR_PROMPT;
+        sb.promptVersion = STORYBOARD_PROMPT_VERSION;
+    }
+
+    const nai = sb.nai;
+    if (nai && typeof nai === 'object' && !sb.activeArtStyleId) {
+        const legacyArtist = String(nai.artistPrefix || '').trim();
+        const legacyQuality = String(nai.qualityTags || '').trim();
+        const legacyNeg = String(nai.negativePrompt || '').trim();
+        if (legacyArtist) {
+            upsertCustomArtStylePreset(sb, {
+                id: 'migrated_custom_style',
+                name: '旧版自定义画风',
+                description: '由旧版画师前缀配置自动迁移',
+                fixedPositive: [legacyArtist, legacyQuality].filter(Boolean).join(', '),
+                fixedNegative: legacyNeg,
+            });
+        } else {
+            sb.activeArtStyleId = DEFAULT_ART_STYLE_ID;
+        }
+        delete nai.artistPrefix;
+        delete nai.qualityTags;
+        delete nai.negativePrompt;
+    }
+}
+
 export function getSettings() {
     const ctx = getSTContext();
     if (!ctx.extensionSettings[EXT_ID]) {
@@ -116,6 +156,7 @@ export function getSettings() {
     } else {
         const cur = ctx.extensionSettings[EXT_ID];
         migrateLegacyPlotSettings(cur);
+        migrateStoryboardSettings(cur);
         if (cur.targetSectionsPerChapter === undefined && cur.targetBeatsPerEpisode !== undefined) {
             cur.targetSectionsPerChapter = Number(cur.targetBeatsPerEpisode) || 4;
         }
@@ -183,6 +224,7 @@ export function captureFloorSnapshot(floorIndex, swipeId = 0) {
         turnCount: state.turnCount,
         currentEpisode: structuredClone(state.currentEpisode),
         livingDossier: state.livingDossier,
+        characterVisualDna: structuredClone(state.characterVisualDna || {}),
         episodeSummaries: structuredClone(state.episodeSummaries),
         volumeMetaSummaries: structuredClone(state.volumeMetaSummaries),
         loreCooldowns: structuredClone(state.loreCooldowns),
@@ -218,6 +260,7 @@ export function restoreFloorSnapshot(floorIndex, swipeId = 0) {
     state.currentEpisode = structuredClone(snap.currentEpisode);
     normalizeEpisodeInPlace(state.currentEpisode);
     state.livingDossier = snap.livingDossier;
+    state.characterVisualDna = structuredClone(snap.characterVisualDna || {});
     state.episodeSummaries = structuredClone(snap.episodeSummaries);
     state.volumeMetaSummaries = structuredClone(snap.volumeMetaSummaries);
     state.loreCooldowns = structuredClone(snap.loreCooldowns);

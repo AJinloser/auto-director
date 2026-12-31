@@ -1,4 +1,5 @@
 import { DEFAULT_STORYBOARD_DIRECTOR_PROMPT, DEFAULT_NAI_NEGATIVE } from './constants.js';
+import { getActiveArtStylePreset } from './presets/art-styles.js';
 import { getChatState, getSettings, getSTContext, idbGet, idbPut, saveChatState, simpleHash } from './storage.js';
 import { callLLM, parseJsonFromLLM } from './llm-client.js';
 
@@ -13,7 +14,7 @@ async function unzipFirstImage(arrayBuffer) {
 
     while (offset + 30 <= bytes.length) {
         const sig = view.getUint32(offset, true);
-        if (sig !== 0x04034b50) break; // Local file header signature
+        if (sig !== 0x04034b50) break;
 
         const method = view.getUint16(offset + 8, true);
         let compSize = view.getUint32(offset + 18, true);
@@ -23,7 +24,6 @@ async function unzipFirstImage(arrayBuffer) {
         const name = new TextDecoder().decode(bytes.subarray(nameStart, nameStart + nameLen));
         const dataStart = nameStart + nameLen + extraLen;
 
-        // If data descriptor bit is set and compSize is 0, scan for next signature
         if (compSize === 0) {
             let scan = dataStart;
             while (scan + 4 <= bytes.length) {
@@ -62,7 +62,6 @@ async function unzipFirstImage(arrayBuffer) {
         offset = dataStart + compSize;
     }
 
-    // Fallback: if a custom relay returned raw PNG/JPEG directly instead of ZIP
     if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
         let binary = '';
         for (let i = 0; i < bytes.length; i += 32768) {
@@ -88,6 +87,32 @@ function normalizeNaiUrl(baseUrl) {
     return `${clean}/ai/generate-image`;
 }
 
+export function joinPromptTags(...parts) {
+    return parts
+        .map((p) =>
+            String(p || '')
+                .replace(/\r?\n+/g, ', ')
+                .trim()
+                .replace(/^,+|,+$/g, '')
+                .trim()
+        )
+        .filter(Boolean)
+        .join(', ');
+}
+
+function clampCoord(val, fallback) {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.round(Math.max(0.05, Math.min(0.95, n)) * 100) / 100;
+}
+
+function normalizePanelSize(sizeRaw) {
+    const s = String(sizeRaw || 'portrait').trim().toLowerCase();
+    if (s === 'landscape' || s === '横图') return 'landscape';
+    if (s === 'square' || s === '方图') return 'square';
+    return 'portrait';
+}
+
 function buildCharCaption(charObj) {
     const tag = String(charObj?.tag || '')
         .split(',')
@@ -104,6 +129,139 @@ function buildCharCaption(charObj) {
 }
 
 /**
+ * Pure helper: assemble the exact NovelAI v5 request body from a planned panel + current Art Style Preset + NAI params.
+ * Separates Fixed Art Style Preset (`fixedPositive` / `fixedNegative`) from LLM Dynamic Content (`base_tag`, `base_nl`, `negative`, `characters[].tag/nl/uc`).
+ */
+export function buildNovelAIv5Payload(panel, settingsOverride = null) {
+    const settings = settingsOverride || getSettings();
+    const sb = settings.storyboard || {};
+    const nai = sb.nai || {};
+    const activeStyle = getActiveArtStylePreset(sb);
+
+    const normSize = normalizePanelSize(panel.size);
+    const { width, height } = normSize === 'landscape'
+        ? parseSize(nai.landscapeSize, 1216, 832)
+        : normSize === 'square'
+            ? parseSize(nai.squareSize, 1024, 1024)
+            : parseSize(nai.portraitSize, 832, 1216);
+
+    const model = nai.model || 'nai-diffusion-5-full';
+    const seed = Number(nai.seed) > 0
+        ? Number(nai.seed)
+        : (Number(panel.seed) > 0 ? Number(panel.seed) : Math.floor(Math.random() * 2147483646) + 1);
+
+    const fixedPos = String(activeStyle?.fixedPositive || '').trim();
+    const fixedNeg = String(activeStyle?.fixedNegative || DEFAULT_NAI_NEGATIVE).trim();
+
+    const baseTagJoined = joinPromptTags(fixedPos, panel.base_tag);
+    const baseNl = String(panel.base_nl || '').trim();
+    const baseCaption = baseNl ? `${baseTagJoined}. ${baseNl}` : baseTagJoined;
+    const fullNegative = joinPromptTags(fixedNeg, panel.negative);
+
+    const rawChars = Array.isArray(panel.characters) ? panel.characters : [];
+    const nChars = rawChars.length;
+    const characterPrompts = [];
+    const v4PosChars = [];
+    const v4NegChars = [];
+
+    for (let idx = 0; idx < nChars; idx++) {
+        const ch = rawChars[idx] || {};
+        const cap = buildCharCaption(ch);
+        if (!cap) continue;
+        const uc = joinPromptTags(ch.uc);
+        const defaultX = Math.round(((idx + 1) / (nChars + 1)) * 100) / 100;
+        const center = {
+            x: clampCoord(ch.x ?? ch.center?.x, defaultX),
+            y: clampCoord(ch.y ?? ch.center?.y, 0.5),
+        };
+        characterPrompts.push({
+            prompt: cap,
+            uc,
+            center,
+            enabled: true,
+        });
+        v4PosChars.push({ char_caption: cap, centers: [center] });
+        v4NegChars.push({ char_caption: uc, centers: [center] });
+    }
+
+    const useCoords = Boolean(panel.use_coords) && v4PosChars.length >= 2;
+    const sampler = nai.sampler || 'k_euler_ancestral';
+    const parameters = {
+        params_version: 4,
+        width,
+        height,
+        scale: Number(nai.scale ?? 5.0),
+        sampler,
+        steps: Number(nai.steps ?? 28),
+        n_samples: 1,
+        ucPreset: Number(nai.ucPreset ?? 0),
+        qualityToggle: Boolean(nai.qualityToggle),
+        autoSmea: false,
+        dynamic_thresholding: false,
+        controlnet_strength: 1,
+        legacy: false,
+        legacy_uc: false,
+        add_original_image: true,
+        cfg_rescale: Number(nai.cfgRescale ?? 0.0),
+        noise_schedule: nai.noiseSchedule || 'karras',
+        skip_cfg_above_sigma: nai.varietyBoost ? 58 : null,
+        legacy_v3_extend: false,
+        seed,
+        extra_noise_seed: seed,
+        negative_prompt: fullNegative,
+        reference_strength_multiple: [],
+        reference_image_multiple_cached: [],
+        normalize_reference_strength_multiple: true,
+        use_coords: useCoords,
+        characterPrompts,
+        v4_prompt: {
+            caption: {
+                base_caption: baseCaption,
+                char_captions: v4PosChars,
+            },
+            use_coords: useCoords,
+            use_order: true,
+            legacy_uc: false,
+        },
+        v4_negative_prompt: {
+            caption: {
+                base_caption: fullNegative,
+                char_captions: v4NegChars,
+            },
+            use_coords: false,
+            use_order: false,
+            legacy_uc: false,
+        },
+    };
+
+    if (sampler === 'k_euler_ancestral') {
+        parameters.deliberate_euler_ancestral_bug = false;
+        parameters.prefer_brownian = true;
+    }
+
+    return {
+        body: {
+            input: baseCaption,
+            model,
+            action: 'generate',
+            parameters,
+            use_new_shared_trial: true,
+        },
+        meta: {
+            seed,
+            width,
+            height,
+            model,
+            stylePresetId: activeStyle?.id || '',
+            stylePresetName: activeStyle?.name || '',
+            baseCaption,
+            fullNegative,
+            characterCount: v4PosChars.length,
+        },
+    };
+}
+
+/**
  * Call NovelAI v5 API (`nai-diffusion-5-full` / `nai-diffusion-5-curated` / `nai-diffusion-5-full-medium`)
  * Supports official NovelAI v5 API and custom reverse-proxy URL + custom headers.
  */
@@ -115,73 +273,7 @@ export async function generateNovelAIv5Image(panel) {
         throw new Error('请先在绘画导演设置中填写 NovelAI v5 API Key');
     }
 
-    const isLandscape = String(panel.size || '').toLowerCase() === 'landscape';
-    const { width, height } = isLandscape
-        ? parseSize(nai.landscapeSize, 1216, 832)
-        : parseSize(nai.portraitSize, 832, 1216);
-
-    const model = nai.model || 'nai-diffusion-5-full';
-    const seed = Number(nai.seed) > 0 ? Number(nai.seed) : Math.floor(Math.random() * 2 ** 32);
-    const artist = String(nai.artistPrefix || '').trim();
-    const quality = String(nai.qualityTags || '').trim();
-    const baseTag = [artist, String(panel.base_tag || '').trim(), quality].filter(Boolean).join(', ');
-    const baseNl = String(panel.base_nl || '').trim();
-    const baseCaption = baseNl ? `${baseTag}. ${baseNl}` : baseTag;
-    const negative = String(nai.negativePrompt || DEFAULT_NAI_NEGATIVE).trim();
-
-    const charCaptions = (Array.isArray(panel.characters) ? panel.characters : [])
-        .map((c) => buildCharCaption(c))
-        .filter(Boolean)
-        .map((cap) => ({ char_caption: cap, centers: [{ x: 0.5, y: 0.5 }] }));
-
-    const sampler = nai.sampler || 'k_euler_ancestral';
-    const parameters = {
-        params_version: 4,
-        width,
-        height,
-        scale: Number(nai.scale ?? 5.0),
-        sampler,
-        steps: Number(nai.steps ?? 28),
-        n_samples: 1,
-        ucPreset: 3,
-        qualityToggle: true,
-        dynamic_thresholding: false,
-        controlnet_strength: 1,
-        legacy: false,
-        legacy_uc: false,
-        add_original_image: true,
-        cfg_rescale: Number(nai.cfgRescale ?? 0.18),
-        noise_schedule: nai.noiseSchedule || 'karras',
-        skip_cfg_above_sigma: nai.varietyBoost ? 58 : null,
-        legacy_v3_extend: false,
-        seed,
-        negative_prompt: negative,
-        reference_strength_multiple: [],
-        reference_image_multiple_cached: [],
-        normalize_reference_strength_multiple: true,
-        use_coords: false,
-        characterPrompts: [],
-        v4_prompt: {
-            caption: {
-                base_caption: baseCaption,
-                char_captions: charCaptions,
-            },
-            use_coords: false,
-            use_order: true,
-        },
-        v4_negative_prompt: {
-            caption: {
-                base_caption: negative,
-                char_captions: charCaptions.map(() => ({ char_caption: '', centers: [{ x: 0.5, y: 0.5 }] })),
-            },
-            legacy_uc: false,
-        },
-    };
-
-    if (sampler === 'k_euler_ancestral') {
-        parameters.deliberate_euler_ancestral_bug = false;
-        parameters.prefer_brownian = true;
-    }
+    const { body, meta } = buildNovelAIv5Payload(panel, settings);
 
     const headers = {
         'Content-Type': 'application/json',
@@ -198,13 +290,7 @@ export async function generateNovelAIv5Image(panel) {
     const resp = await fetch(normalizeNaiUrl(nai.endpointUrl), {
         method: 'POST',
         headers,
-        body: JSON.stringify({
-            input: baseCaption,
-            model,
-            action: 'generate',
-            parameters,
-            use_new_shared_trial: true,
-        }),
+        body: JSON.stringify(body),
     });
 
     if (!resp.ok) {
@@ -214,13 +300,77 @@ export async function generateNovelAIv5Image(panel) {
 
     const buf = await resp.arrayBuffer();
     const { dataUrl, filename } = await unzipFirstImage(buf);
-    return { dataUrl, filename, seed, width, height, model, baseCaption };
+    return {
+        dataUrl,
+        filename,
+        seed: meta.seed,
+        width: meta.width,
+        height: meta.height,
+        model: meta.model,
+        stylePresetId: meta.stylePresetId,
+        stylePresetName: meta.stylePresetName,
+        baseCaption: meta.baseCaption,
+        fullNegative: meta.fullNegative,
+    };
+}
+
+function formatCharacterVisualDnaBlock(dnaMap) {
+    const entries = Object.entries(dnaMap || {}).filter(([, v]) => v && v.dna_tags);
+    if (!entries.length) return '';
+    return entries
+        .map(([name, v]) => {
+            const parts = [
+                `${name}`,
+                v.sex ? `(${v.sex})` : '',
+                `: ${v.dna_tags}`,
+                v.body_uc ? ` | body_uc: ${v.body_uc}` : '',
+            ];
+            return `- ${parts.join('')}`;
+        })
+        .join('\n');
+}
+
+function formatPreviousFloorVisualContinuity(state, currentFloorIndex) {
+    const prevFloors = Object.keys(state.illustrations || {})
+        .map(Number)
+        .filter((f) => Number.isFinite(f) && f < currentFloorIndex)
+        .sort((a, b) => b - a);
+    if (!prevFloors.length) return '';
+    const lastRec = state.illustrations[prevFloors[0]];
+    const lastPanel = lastRec?.panels?.[lastRec.panels.length - 1];
+    if (!lastPanel) return '';
+    const charBrief = (lastPanel.characters || [])
+        .map((c) => `  * ${c.name}: ${String(c.tag || '').slice(0, 260)}`)
+        .join('\n');
+    return [
+        `上一楼（#${prevFloors[0]}）末张分镜《${lastPanel.caption}》：`,
+        `- 场景基底：${String(lastPanel.base_tag || '').slice(0, 260)}`,
+        charBrief ? `- 角色末态：\n${charBrief}` : '',
+    ].filter(Boolean).join('\n');
+}
+
+function applyCharacterDnaUpdates(state, updates) {
+    if (!Array.isArray(updates) || !updates.length) return;
+    if (!state.characterVisualDna || typeof state.characterVisualDna !== 'object') {
+        state.characterVisualDna = {};
+    }
+    for (const item of updates) {
+        const name = String(item?.name || '').trim();
+        const dnaTags = String(item?.dna_tags || '').trim();
+        if (!name || !dnaTags) continue;
+        const prev = state.characterVisualDna[name] || {};
+        state.characterVisualDna[name] = {
+            sex: String(item.sex || prev.sex || 'girl').trim(),
+            dna_tags: dnaTags,
+            body_uc: String(item.body_uc ?? prev.body_uc ?? '').trim(),
+        };
+    }
 }
 
 /**
  * Step 1 of Single-Floor Multi-Panel Storyboard:
- * Frontier Creative model reads the entire floor prose + Living Dossier + Character Appearance Bank,
- * outputs multiple visual panels with verbatim `insert_after` paragraph anchors.
+ * Frontier Creative model reads the entire floor prose + Living Dossier + Visual DNA Bank,
+ * outputs multiple visual panels with verbatim `insert_after` anchors and dynamic positive/negative prompts.
  */
 export async function planFloorStoryboard(floorIndex) {
     const ctx = getSTContext();
@@ -233,13 +383,27 @@ export async function planFloorStoryboard(floorIndex) {
 
     const prose = String(msg.mes).trim();
     const sb = settings.storyboard || {};
+    const activeStyle = getActiveArtStylePreset(sb);
     const systemPrompt = String(sb.directorPrompt || DEFAULT_STORYBOARD_DIRECTOR_PROMPT)
         .replace(/\{\{min_panels\}\}/g, String(sb.minPanelsPerFloor ?? 2))
         .replace(/\{\{max_panels\}\}/g, String(sb.maxPanelsPerFloor ?? 4));
 
+    const dnaBlock = formatCharacterVisualDnaBlock(state.characterVisualDna);
+    const prevVisualBlock = formatPreviousFloorVisualContinuity(state, floorIndex);
+
     const userSections = [
-        sb.characterAppearanceBank?.trim() ? `【角色固定外貌词库（优先照抄英文特征锚点）】\n${sb.characterAppearanceBank.trim()}` : '',
-        state.livingDossier ? `【活跃人物活世界档案（实时着装/破损/道具/光影以此为准）】\n${state.livingDossier}` : '',
+        sb.characterAppearanceBank?.trim()
+            ? `【用户全局角色固定外貌词库（最高优先级，原样复用）】\n${sb.characterAppearanceBank.trim()}`
+            : '',
+        dnaBlock
+            ? `【本聊已锁定角色视觉 DNA 账本（跨图跨楼零漂移复用）】\n${dnaBlock}`
+            : '',
+        state.livingDossier
+            ? `【活跃人物活世界档案（实时着装/破损/污渍/道具/光影以此为准）】\n${state.livingDossier}`
+            : '',
+        prevVisualBlock
+            ? `【上一楼末帧视觉连戏参考（未换场/未换装/未清洗时保持延续）】\n${prevVisualBlock}`
+            : '',
         `【本楼完整小说正文（共 ${prose.length} 字）】\n${prose}`,
     ].filter(Boolean);
 
@@ -249,24 +413,43 @@ export async function planFloorStoryboard(floorIndex) {
     ]);
 
     const parsed = parseJsonFromLLM(res.text);
+    applyCharacterDnaUpdates(state, parsed?.character_dna_updates);
+
     const rawPanels = Array.isArray(parsed?.panels) ? parsed.panels : [];
     const proseHash = simpleHash(prose);
 
-    const panels = rawPanels.map((p, idx) => ({
-        id: `f${floorIndex}_p${idx}_${Date.now().toString(36)}`,
-        caption: String(p.caption || `分镜 ${idx + 1}`).trim(),
-        insert_after: String(p.insert_after || '').trim(),
-        size: String(p.size || 'portrait').toLowerCase() === 'landscape' ? 'landscape' : 'portrait',
-        base_tag: String(p.base_tag || '').trim(),
-        base_nl: String(p.base_nl || '').trim(),
-        characters: Array.isArray(p.characters) ? p.characters : [],
-        imageKey: null,
-        status: 'planned', // 'planned' | 'generating' | 'done' | 'error'
-        error: '',
-    }));
+    const panels = rawPanels.map((p, idx) => {
+        const chars = (Array.isArray(p.characters) ? p.characters : []).map((c, ci, arr) => ({
+            name: String(c?.name || `角色${ci + 1}`).trim(),
+            x: clampCoord(c?.x ?? c?.center?.x, Math.round(((ci + 1) / (arr.length + 1)) * 100) / 100),
+            y: clampCoord(c?.y ?? c?.center?.y, 0.5),
+            tag: String(c?.tag || '').trim(),
+            nl: String(c?.nl || '').trim(),
+            uc: String(c?.uc || '').trim(),
+        }));
+
+        return {
+            id: `f${floorIndex}_p${idx}_${Date.now().toString(36)}`,
+            caption: String(p.caption || `分镜 ${idx + 1}`).trim(),
+            insert_after: String(p.insert_after || '').trim(),
+            size: normalizePanelSize(p.size),
+            use_coords: Boolean(p.use_coords),
+            base_tag: String(p.base_tag || '').trim(),
+            base_nl: String(p.base_nl || '').trim(),
+            negative: String(p.negative || '').trim(),
+            characters: chars,
+            imageKey: null,
+            stylePresetId: activeStyle?.id || '',
+            stylePresetName: activeStyle?.name || '',
+            status: 'planned', // 'planned' | 'generating' | 'done' | 'error'
+            error: '',
+        };
+    });
 
     state.illustrations[floorIndex] = {
         proseHash,
+        stylePresetId: activeStyle?.id || '',
+        stylePresetName: activeStyle?.name || '',
         panels,
         updatedAt: Date.now(),
     };
@@ -275,7 +458,7 @@ export async function planFloorStoryboard(floorIndex) {
 }
 
 /**
- * Render one panel via NovelAI v5 and persist in IndexedDB.
+ * Render one panel via NovelAI v5 using the CURRENTLY active Art Style Preset and persist in IndexedDB.
  */
 export async function renderStoryboardPanel(floorIndex, panelId) {
     const state = getChatState();
@@ -295,11 +478,15 @@ export async function renderStoryboardPanel(floorIndex, panelId) {
             width: img.width,
             height: img.height,
             model: img.model,
+            stylePresetId: img.stylePresetId,
+            stylePresetName: img.stylePresetName,
             createdAt: Date.now(),
         });
         panel.imageKey = imageKey;
         panel.status = 'done';
         panel.seed = img.seed;
+        panel.stylePresetId = img.stylePresetId;
+        panel.stylePresetName = img.stylePresetName;
         await saveChatState(true);
         await mountFloorIllustrationsInDOM(floorIndex);
         return panel;
@@ -313,16 +500,15 @@ export async function renderStoryboardPanel(floorIndex, panelId) {
 
 /**
  * Full floor pipeline: Plan multi-panel storyboard -> Render all panels via NovelAI v5 -> Mount inline below matched paragraphs.
- * Prose-only hash idempotency lock prevents re-running if prose hasn't changed (unless force=true).
  */
-export async function illustrateFloor(floorIndex, { force = false, renderImages = true } = {}) {
+export async function illustrateFloor(floorIndex, { force = false, renderImages = true, replan = true } = {}) {
     const ctx = getSTContext();
     const state = getChatState();
     const prose = String(ctx.chat?.[floorIndex]?.mes || '').trim();
     const currentHash = simpleHash(prose);
 
     let record = state.illustrations?.[floorIndex];
-    if (force || !record || record.proseHash !== currentHash || !record.panels?.length) {
+    if (!record || record.proseHash !== currentHash || !record.panels?.length || (force && replan)) {
         record = await planFloorStoryboard(floorIndex);
     }
 
@@ -338,8 +524,14 @@ export async function illustrateFloor(floorIndex, { force = false, renderImages 
 }
 
 /**
+ * Re-render an already-planned floor with the currently selected Art Style Preset without re-running the LLM storyboard planner.
+ */
+export async function rerenderFloorWithCurrentStyle(floorIndex) {
+    return illustrateFloor(floorIndex, { force: true, renderImages: true, replan: false });
+}
+
+/**
  * Non-destructively mount persisted illustrations inline after matching `insert_after` paragraphs inside ST's `.mes[mesid="..."] .mes_text`.
- * Never mutates chat[floorIndex].mes and never hijacks #chat virtual scrolling!
  */
 export async function mountFloorIllustrationsInDOM(floorIndex) {
     const state = getChatState();
@@ -349,7 +541,6 @@ export async function mountFloorIllustrationsInDOM(floorIndex) {
     const mesEl = document.querySelector(`.mes[mesid="${floorIndex}"] .mes_text`);
     if (!mesEl) return;
 
-    // Remove previous AutoDirector mounts inside this message only
     mesEl.querySelectorAll('.ad-inline-illust').forEach((el) => el.remove());
 
     const paragraphs = Array.from(mesEl.querySelectorAll('p'));
@@ -359,14 +550,15 @@ export async function mountFloorIllustrationsInDOM(floorIndex) {
         const imgRec = await idbGet('images', panel.imageKey);
         if (!imgRec?.dataUrl) continue;
 
+        const styleTag = panel.stylePresetName ? ` · ${panel.stylePresetName}` : '';
         const figure = document.createElement('figure');
         figure.className = 'ad-inline-illust';
         figure.dataset.panelId = panel.id;
         figure.innerHTML = `
             <img src="${imgRec.dataUrl}" alt="${escapeHtml(panel.caption)}" loading="lazy" />
             <figcaption class="ad-illust-caption">
-                <span>${escapeHtml(panel.caption)}</span>
-                <button type="button" class="ad-illust-regen" title="重绘此图">重绘</button>
+                <span>${escapeHtml(panel.caption)}${escapeHtml(styleTag)}</span>
+                <button type="button" class="ad-illust-regen" title="用当前画风预设重绘此图">重绘</button>
             </figcaption>
         `;
         figure.querySelector('.ad-illust-regen')?.addEventListener('click', async (ev) => {
@@ -383,7 +575,6 @@ export async function mountFloorIllustrationsInDOM(floorIndex) {
             }
         });
 
-        // Match `insert_after` to paragraph
         const anchor = String(panel.insert_after || '').trim();
         let targetP = null;
         if (anchor && paragraphs.length > 0) {

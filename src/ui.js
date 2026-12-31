@@ -23,7 +23,25 @@ import {
     listStylePresets,
     upsertCustomStylePreset,
 } from './style-engine.js';
-import { illustrateFloor, planFloorStoryboard } from './storyboard-nai.js';
+import {
+    illustrateFloor,
+    planFloorStoryboard,
+    renderStoryboardPanel,
+    rerenderFloorWithCurrentStyle,
+} from './storyboard-nai.js';
+import {
+    DEFAULT_STORYBOARD_DIRECTOR_PROMPT,
+    STORYBOARD_PROMPT_VERSION,
+} from './constants.js';
+import {
+    deleteOrResetArtStylePreset,
+    getActiveArtStylePreset,
+    getBuiltinArtStyleById,
+    listArtStylePresets,
+    parseArtStyleText,
+    updateArtStylePresetContent,
+    upsertCustomArtStylePreset,
+} from './presets/art-styles.js';
 import {
     AUTO_OPTION_ID,
     CUSTOM_RECIPE_ID,
@@ -571,11 +589,36 @@ function renderStyleTab(el, settings) {
     });
 }
 
-function renderStoryboardTab(el, settings) {
+function renderStoryboardTab(el, settings, state) {
     const sb = settings.storyboard;
     const nai = sb.nai;
     const ctx = getSTContext();
     const lastFloor = Math.max(0, (ctx.chat?.length || 1) - 1);
+    const artStyles = listArtStylePresets(sb);
+    const activeStyle = getActiveArtStylePreset(sb);
+    const isBuiltIn = Boolean(getBuiltinArtStyleById(activeStyle?.id));
+    const dnaEntries = Object.entries(state.characterVisualDna || {});
+    const floorRecord = state.illustrations?.[lastFloor];
+
+    const panelsPreviewHtml = floorRecord?.panels?.length
+        ? floorRecord.panels.map((p, idx) => `
+            <div class="ad-card">
+                <div class="ad-beat-head">
+                    <span>#${idx + 1} · ${esc(p.caption)}</span>
+                    <span class="ad-badge">${esc(p.size)}${p.stylePresetName ? ` · ${esc(p.stylePresetName)}` : ''} · ${esc(p.status)}</span>
+                </div>
+                <div class="ad-small"><b>穿插锚点：</b>${esc(p.insert_after || '（文末）')}</div>
+                <div class="ad-prompt-code"><b>动态正面 Base：</b>${esc(p.base_tag)}${p.base_nl ? `\n${esc(p.base_nl)}` : ''}</div>
+                ${p.negative ? `<div class="ad-prompt-code"><b>动态负面 Base：</b>${esc(p.negative)}</div>` : ''}
+                ${(p.characters || []).map((c, ci) => `
+                    <div class="ad-prompt-code"><b>角色 ${ci + 1} · ${esc(c.name)}</b> (${c.x}, ${c.y})\n<b>Tag：</b>${esc(c.tag)}${c.nl ? `\n<b>NL：</b>${esc(c.nl)}` : ''}${c.uc ? `\n<b>UC：</b>${esc(c.uc)}` : ''}</div>
+                `).join('')}
+                <div class="ad-btn-group">
+                    <button type="button" class="ad-btn ad-sb-render-one" data-panel-id="${esc(p.id)}">🖌️ 用当前画风绘制此张</button>
+                </div>
+            </div>
+        `).join('')
+        : '<div class="ad-empty">当前楼层尚未生成分镜规划。点击「📝 仅测试分镜规划」或「🎨 为最新楼分镜并出图」。</div>';
 
     el.innerHTML = `
         <div class="ad-section">
@@ -590,8 +633,30 @@ function renderStoryboardTab(el, settings) {
             <div class="ad-btn-group">
                 <button type="button" class="ad-btn primary" id="ad-sb-run-last">🎨 为最新楼(#${lastFloor})分镜并出图</button>
                 <button type="button" class="ad-btn" id="ad-sb-plan-only">📝 仅测试分镜规划</button>
+                <button type="button" class="ad-btn" id="ad-sb-rerender-style" ${floorRecord?.panels?.length ? '' : 'disabled'}>🖌️ 用当前画风重绘本楼</button>
             </div>
         </div>
+
+        <div class="ad-section">
+            <h4>画风预设（固定正面画师串 + 固定负面提示词 · 与动态分镜正交热切换）</h4>
+            <select id="ad-art-style" class="ad-select">
+                ${artStyles.map((st) => `<option value="${esc(st.id)}" ${st.id === activeStyle?.id ? 'selected' : ''}>${esc(st.name)}${st.builtIn ? (st.isOverridden ? ' [内置·已修改]' : ' [内置]') : ' [自定义]'}</option>`).join('')}
+            </select>
+            ${activeStyle?.description ? `<p class="ad-small">${esc(activeStyle.description)}</p>` : ''}
+            <div class="ad-btn-group">
+                <button type="button" class="ad-btn" id="ad-art-new">+ 新建画风</button>
+                <button type="button" class="ad-btn" id="ad-art-import">📥 导入柏宝绘 TXT / JSON</button>
+                <button type="button" class="ad-btn" id="ad-art-export">📤 导出 JSON</button>
+                ${isBuiltIn
+                    ? (activeStyle?.isOverridden ? '<button type="button" class="ad-btn" id="ad-art-reset">↺ 恢复内置默认</button>' : '')
+                    : '<button type="button" class="ad-btn danger" id="ad-art-del">🗑️ 删除预设</button>'}
+            </div>
+            <label class="ad-label">固定正面画师串（Fixed Positive · 自动拼在动态分镜前）</label>
+            <textarea id="ad-art-fixed-pos" class="ad-textarea" rows="4">${esc(activeStyle?.fixedPositive || '')}</textarea>
+            <label class="ad-label">固定负面提示词（Fixed Negative · 自动拼在动态负面词前）</label>
+            <textarea id="ad-art-fixed-neg" class="ad-textarea" rows="4">${esc(activeStyle?.fixedNegative || '')}</textarea>
+        </div>
+
         <div class="ad-section">
             <h4>NovelAI v5 参数配置</h4>
             <label class="ad-label">接口端点（官方或反代中转）</label>
@@ -608,32 +673,166 @@ function renderStoryboardTab(el, settings) {
                 </label>
                 <label>竖图 <input id="ad-nai-port" class="ad-input-sm" value="${esc(nai.portraitSize)}" /></label>
                 <label>横图 <input id="ad-nai-land" class="ad-input-sm" value="${esc(nai.landscapeSize)}" /></label>
+                <label>方图 <input id="ad-nai-sq" class="ad-input-sm" value="${esc(nai.squareSize || '1024x1024')}" /></label>
             </div>
-            <label class="ad-label">画风/画师前缀（可选）</label>
-            <input id="ad-nai-artist" class="ad-input" value="${esc(nai.artistPrefix)}" />
-            <label class="ad-label">角色固定外貌词库（可选，每行“角色名: english tags”）</label>
-            <textarea id="ad-sb-chars" class="ad-textarea" rows="3">${esc(sb.characterAppearanceBank)}</textarea>
-            <label class="ad-label">绘画导演提示词（可自定义）</label>
-            <textarea id="ad-sb-prompt" class="ad-textarea" rows="6">${esc(sb.directorPrompt)}</textarea>
+            <div class="ad-row">
+                <label>Steps <input id="ad-nai-steps" type="number" min="10" max="50" value="${nai.steps ?? 28}" class="ad-num" /></label>
+                <label>Scale <input id="ad-nai-scale" type="number" step="0.5" min="1" max="12" value="${nai.scale ?? 5.0}" class="ad-num" /></label>
+                <label>CFG Rescale <input id="ad-nai-cfg" type="number" step="0.02" min="0" max="1" value="${nai.cfgRescale ?? 0.0}" class="ad-num" /></label>
+                <label class="ad-switch-inline"><input type="checkbox" id="ad-nai-qt" ${nai.qualityToggle ? 'checked' : ''} /> 附加官方 QualityToggle</label>
+            </div>
         </div>
+
+        <div class="ad-section">
+            <h4>角色视觉 DNA 与绘画导演提示词</h4>
+            <label class="ad-label">全局角色固定外貌词库（可选，每行“角色名: english tags”，最高优先级）</label>
+            <textarea id="ad-sb-chars" class="ad-textarea" rows="3" placeholder="例：沈清微: girl, long black hair, hairpin, sharp eyes, pale skin, huge breasts">${esc(sb.characterAppearanceBank)}</textarea>
+            <details class="ad-details">
+                <summary class="ad-details-sum">
+                    <span>本聊自动锁定角色视觉 DNA（${dnaEntries.length} 位）</span>
+                </summary>
+                <div class="ad-subblock">
+                    ${dnaEntries.length
+                        ? dnaEntries.map(([name, v]) => `<div class="ad-small">• <b>${esc(name)}</b> (${esc(v.sex)}): ${esc(v.dna_tags)}${v.body_uc ? ` <i>| uc: ${esc(v.body_uc)}</i>` : ''}</div>`).join('')
+                        : '<div class="ad-empty">尚无自动登记角色 DNA（分镜导演首次出图后自动锁定）。</div>'}
+                    ${dnaEntries.length ? '<button type="button" class="ad-btn" id="ad-sb-clear-dna">清空本聊自动 DNA</button>' : ''}
+                </div>
+            </details>
+            <div class="ad-row ad-row-between">
+                <label class="ad-label">绘画导演系统提示词（支持自定义）</label>
+                <button type="button" class="ad-btn" id="ad-sb-reset-prompt">↺ 恢复默认提示词</button>
+            </div>
+            <textarea id="ad-sb-prompt" class="ad-textarea" rows="8">${esc(sb.directorPrompt)}</textarea>
+        </div>
+
+        <details class="ad-section ad-details" ${floorRecord?.panels?.length ? 'open' : ''}>
+            <summary class="ad-details-sum">
+                <b>最新楼层 (#${lastFloor}) 分镜与动态提示词预览</b>
+                <span class="ad-badge">${floorRecord?.panels?.length || 0} 张</span>
+            </summary>
+            ${panelsPreviewHtml}
+        </details>
     `;
 
     el.querySelector('#ad-sb-enable')?.addEventListener('change', (e) => { sb.enabled = e.target.checked; saveSettings(); });
     el.querySelector('#ad-sb-auto')?.addEventListener('change', (e) => { sb.autoTriggerAfterBeat = e.target.checked; saveSettings(); });
-    el.querySelector('#ad-sb-min')?.addEventListener('change', (e) => { sb.minPanelsPerFloor = Number(e.target.value) || 1; saveSettings(); });
-    el.querySelector('#ad-sb-max')?.addEventListener('change', (e) => { sb.maxPanelsPerFloor = Number(e.target.value) || 4; saveSettings(); });
+    el.querySelector('#ad-sb-min')?.addEventListener('change', (e) => { sb.minPanelsPerFloor = Math.max(0, Number(e.target.value) || 0); saveSettings(); });
+    el.querySelector('#ad-sb-max')?.addEventListener('change', (e) => { sb.maxPanelsPerFloor = Math.max(1, Number(e.target.value) || 4); saveSettings(); });
+
+    el.querySelector('#ad-art-style')?.addEventListener('change', (e) => {
+        sb.activeArtStyleId = e.target.value;
+        saveSettings();
+        renderDrawer();
+    });
+    el.querySelector('#ad-art-fixed-pos')?.addEventListener('change', (e) => {
+        updateArtStylePresetContent(sb, activeStyle.id, {
+            fixedPositive: e.target.value,
+            fixedNegative: el.querySelector('#ad-art-fixed-neg')?.value ?? activeStyle.fixedNegative,
+        });
+        saveSettings();
+        renderDrawer();
+    });
+    el.querySelector('#ad-art-fixed-neg')?.addEventListener('change', (e) => {
+        updateArtStylePresetContent(sb, activeStyle.id, {
+            fixedPositive: el.querySelector('#ad-art-fixed-pos')?.value ?? activeStyle.fixedPositive,
+            fixedNegative: e.target.value,
+        });
+        saveSettings();
+        renderDrawer();
+    });
+    el.querySelector('#ad-art-new')?.addEventListener('click', () => {
+        const name = prompt('请输入新画风预设名称（如：赛璐璐日漫风）：');
+        if (!name || !name.trim()) return;
+        upsertCustomArtStylePreset(sb, {
+            name: name.trim(),
+            description: '用户新建自定义画风预设',
+            fixedPositive: activeStyle?.fixedPositive || '',
+            fixedNegative: activeStyle?.fixedNegative || '',
+        });
+        saveSettings();
+        renderDrawer();
+    });
+    el.querySelector('#ad-art-import')?.addEventListener('click', () => {
+        const raw = prompt('粘贴柏宝绘 .txt 画师串（「正面画师串 ... 负面：...」）或 JSON 预设：');
+        if (!raw || !raw.trim()) return;
+        try {
+            let fallbackName = '导入画风';
+            if (!raw.trim().startsWith('{')) {
+                const inputName = prompt('为导入的柏宝绘画师串命名：', '自定义画风');
+                if (inputName && inputName.trim()) fallbackName = inputName.trim();
+            }
+            const parsed = parseArtStyleText(raw, fallbackName);
+            upsertCustomArtStylePreset(sb, parsed);
+            saveSettings();
+            renderDrawer();
+        } catch (err) {
+            alert(`导入画风预设失败：${err.message}`);
+        }
+    });
+    el.querySelector('#ad-art-export')?.addEventListener('click', () => {
+        if (!activeStyle) return;
+        const payload = {
+            id: activeStyle.id,
+            name: activeStyle.name,
+            description: activeStyle.description || '',
+            fixedPositive: activeStyle.fixedPositive || '',
+            fixedNegative: activeStyle.fixedNegative || '',
+        };
+        const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = `art_style_${activeStyle.id}.json`;
+        a.click();
+    });
+    el.querySelector('#ad-art-reset')?.addEventListener('click', () => {
+        if (!confirm(`恢复内置画风「${activeStyle.name}」的默认固定正负面提示词？`)) return;
+        deleteOrResetArtStylePreset(sb, activeStyle.id);
+        saveSettings();
+        renderDrawer();
+    });
+    el.querySelector('#ad-art-del')?.addEventListener('click', () => {
+        if (!confirm(`确认删除自定义画风「${activeStyle.name}」？`)) return;
+        deleteOrResetArtStylePreset(sb, activeStyle.id);
+        saveSettings();
+        renderDrawer();
+    });
+
     el.querySelector('#ad-nai-url')?.addEventListener('change', (e) => { nai.endpointUrl = e.target.value; saveSettings(); });
     el.querySelector('#ad-nai-key')?.addEventListener('change', (e) => { nai.apiKey = e.target.value; saveSettings(); });
     el.querySelector('#ad-nai-model')?.addEventListener('change', (e) => { nai.model = e.target.value; saveSettings(); });
     el.querySelector('#ad-nai-port')?.addEventListener('change', (e) => { nai.portraitSize = e.target.value; saveSettings(); });
     el.querySelector('#ad-nai-land')?.addEventListener('change', (e) => { nai.landscapeSize = e.target.value; saveSettings(); });
-    el.querySelector('#ad-nai-artist')?.addEventListener('change', (e) => { nai.artistPrefix = e.target.value; saveSettings(); });
+    el.querySelector('#ad-nai-sq')?.addEventListener('change', (e) => { nai.squareSize = e.target.value; saveSettings(); });
+    el.querySelector('#ad-nai-steps')?.addEventListener('change', (e) => { nai.steps = Math.max(10, Math.min(50, Number(e.target.value) || 28)); saveSettings(); });
+    el.querySelector('#ad-nai-scale')?.addEventListener('change', (e) => { nai.scale = Math.max(1, Math.min(12, Number(e.target.value) || 5.0)); saveSettings(); });
+    el.querySelector('#ad-nai-cfg')?.addEventListener('change', (e) => { nai.cfgRescale = Math.max(0, Math.min(1, Number(e.target.value) || 0)); saveSettings(); });
+    el.querySelector('#ad-nai-qt')?.addEventListener('change', (e) => { nai.qualityToggle = e.target.checked; saveSettings(); });
+
     el.querySelector('#ad-sb-chars')?.addEventListener('change', (e) => { sb.characterAppearanceBank = e.target.value; saveSettings(); });
-    el.querySelector('#ad-sb-prompt')?.addEventListener('change', (e) => { sb.directorPrompt = e.target.value; saveSettings(); });
+    el.querySelector('#ad-sb-clear-dna')?.addEventListener('click', async () => {
+        if (!confirm('确认清空当前聊天的自动锁定角色视觉 DNA？')) return;
+        state.characterVisualDna = {};
+        await saveChatState(true);
+        renderDrawer();
+    });
+    el.querySelector('#ad-sb-prompt')?.addEventListener('change', (e) => {
+        sb.directorPrompt = e.target.value;
+        sb.directorPromptCustomized = true;
+        saveSettings();
+    });
+    el.querySelector('#ad-sb-reset-prompt')?.addEventListener('click', () => {
+        if (!confirm('确认恢复最新版默认绘画导演提示词？')) return;
+        sb.directorPrompt = DEFAULT_STORYBOARD_DIRECTOR_PROMPT;
+        sb.directorPromptCustomized = false;
+        sb.promptVersion = STORYBOARD_PROMPT_VERSION;
+        saveSettings();
+        renderDrawer();
+    });
 
     el.querySelector('#ad-sb-plan-only')?.addEventListener('click', async () => {
         try {
             const rec = await planFloorStoryboard(lastFloor);
+            renderDrawer();
             alert(`分镜策划完成，共 ${rec.panels.length} 张：\n` + rec.panels.map((p, i) => `${i + 1}. ${p.caption} (${p.size})`).join('\n'));
         } catch (err) {
             alert(`分镜规划失败：${err.message}`);
@@ -642,10 +841,34 @@ function renderStoryboardTab(el, settings) {
     el.querySelector('#ad-sb-run-last')?.addEventListener('click', async () => {
         try {
             const rec = await illustrateFloor(lastFloor, { force: true, renderImages: true });
-            alert(`第 ${lastFloor} 楼已完成 ${rec.panels.length} 张 NovelAI v5 插图渲染！`);
+            renderDrawer();
+            alert(`第 ${lastFloor} 楼已完成 ${rec.panels.length} 张 NovelAI v5 插图渲染（画风：${activeStyle?.name || '默认'}）！`);
         } catch (err) {
             alert(`出图失败：${err.message}`);
         }
+    });
+    el.querySelector('#ad-sb-rerender-style')?.addEventListener('click', async () => {
+        try {
+            const rec = await rerenderFloorWithCurrentStyle(lastFloor);
+            renderDrawer();
+            alert(`已复用原分镜并以「${activeStyle?.name || '默认'}」重绘 ${rec.panels.length} 张插图！`);
+        } catch (err) {
+            alert(`重绘失败：${err.message}`);
+        }
+    });
+    el.querySelectorAll('.ad-sb-render-one').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+            const pid = btn.dataset.panelId;
+            btn.disabled = true;
+            btn.textContent = '绘制中...';
+            try {
+                await renderStoryboardPanel(lastFloor, pid);
+                renderDrawer();
+            } catch (err) {
+                alert(`单张绘制失败：${err.message}`);
+                renderDrawer();
+            }
+        });
     });
 }
 

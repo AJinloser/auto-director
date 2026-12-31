@@ -27,12 +27,20 @@ import {
     updateLivingDossierFromFloor,
 } from './src/director-engine.js';
 import {
+    buildNovelAIv5Payload,
     generateNovelAIv5Image,
     illustrateFloor,
     mountFloorIllustrationsInDOM,
     planFloorStoryboard,
     renderStoryboardPanel,
+    rerenderFloorWithCurrentStyle,
 } from './src/storyboard-nai.js';
+import {
+    BUILTIN_ART_STYLES,
+    getActiveArtStylePreset,
+    listArtStylePresets,
+    parseArtStyleText,
+} from './src/presets/art-styles.js';
 import { initAutoDirectorUI, renderDrawer, toggleDrawer } from './src/ui.js';
 import {
     PLOT_AXES,
@@ -164,7 +172,7 @@ async function bootstrap() {
     }
 
     window.AutoDirector = {
-        version: '1.2.0',
+        version: '1.3.0',
         getSettings,
         saveSettings,
         getChatState,
@@ -176,6 +184,10 @@ async function bootstrap() {
         getStoryScale,
         getPlotRecipe,
         composePlotFramework,
+        BUILTIN_ART_STYLES,
+        listArtStylePresets,
+        getActiveArtStylePreset,
+        parseArtStyleText,
         refreshWorldbookView,
         planVolumeOutline,
         planChapterOutline,
@@ -188,15 +200,17 @@ async function bootstrap() {
         updateLivingDossierFromFloor,
         finalizeEpisodeAndFoldMemory,
         unhideAllFoldedFloors,
+        buildNovelAIv5Payload,
         planFloorStoryboard,
         renderStoryboardPanel,
+        rerenderFloorWithCurrentStyle,
         illustrateFloor,
         generateNovelAIv5Image,
         getRenderedPromptBlocks,
         toggleDrawer,
     };
 
-    console.log('[AutoDirector] Extension v1.2.0 initialized cleanly.');
+    console.log('[AutoDirector] Extension v1.3.0 initialized cleanly.');
 }
 
 (function init() {
