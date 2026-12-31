@@ -4,12 +4,13 @@ import { parseCustomHeaders } from './text-utils.js';
 
 const REFUSAL_PATTERNS = [
     /^(?:I(?:'m| am)\s+sorry|Sorry),?\s+(?:but\s+)?I\s+(?:can(?:'t|not)|am\s+unable\s+to)/i,
-    /^I\s+(?:can(?:'t|not)|will\s+not|am\s+unable\s+to)\s+(?:fulfill|comply|assist|generate|write|create|continue)/i,
+    /^I\s+(?:can(?:'t|not)|will\s+not|am\s+unable\s+to)\s+(?:fulfill|comply|assist|generate|write|create|continue|index|process|summarize)/i,
     /^As\s+an\s+AI(?:\s+language\s+model)?,?\s+I\s+(?:can(?:'t|not)|am\s+unable)/i,
-    /^(?:很)?抱歉[，,]?\s*我(?:无法|不能|不便|无法满足|无法生成|无法继续|无法协助)/,
-    /^对不起[，,]?\s*我(?:无法|不能|无法生成)/,
+    /^(?:很)?抱歉[，,]?\s*我(?:无法|不能|不便|无法满足|无法生成|无法继续|无法协助|无法照做|无法配合)/,
+    /^对不起[，,]?\s*我(?:无法|不能|无法生成|无法照做)/,
+    /^(?:这个请求|该请求|此请求|这项请求)?我(?:无法|不能)(?:照做|满足|配合|处理|完成|生成|协助|提供|索引)/,
     /违反(?:了)?(?:安全|内容|使用)(?:政策|准则|规范)/,
-    /explicit\s+sexual\s+content|sexually\s+explicit|non-consensual/i,
+    /露骨的性(?:内容|描写|行为)|非自愿性(?:行为|内容)|explicit\s+sexual\s+content|sexually\s+explicit|non-consensual/i,
 ];
 
 /**
@@ -101,15 +102,26 @@ export function resolveSlotProfile(slotName) {
     return { tierName, profile };
 }
 
-function wrapWithPresetSkeleton(messages, profile) {
-    if (!profile?.reusePresetSkeleton) return messages;
-    const { prefixMessages, suffixMessages } = extractPresetSkeleton(profile.presetName || '');
+function wrapWithPresetSkeleton(messages, slotName = '') {
+    const settings = getSettings();
+    if (settings.reusePresetSkeleton === false) return messages;
+    const { prefixMessages, suffixMessages } = extractPresetSkeleton();
     if (!prefixMessages.length && !suffixMessages.length) return messages;
-    return [
+
+    const expectsJson = ['indexer', 'director', 'storyboard'].includes(slotName);
+    const wrapped = [
         ...prefixMessages,
         ...messages,
         ...suffixMessages,
     ];
+
+    if (expectsJson && suffixMessages.length > 0 && wrapped[wrapped.length - 1]?.role !== 'assistant') {
+        wrapped.push({
+            role: 'user',
+            content: '【输出格式提醒】请严格按照上方任务要求直接输出合法 JSON 对象，不要附加正文或多余说明。',
+        });
+    }
+    return wrapped;
 }
 
 function extractTextFromCompletionJson(data) {
@@ -172,7 +184,7 @@ function recordCallDiagnostic(entry) {
 export async function callLLM(slotName, messages, { signal = null, temperature = null, maxTokens = null } = {}) {
     const ctx = getSTContext();
     const { tierName, profile } = resolveSlotProfile(slotName);
-    const finalMessages = wrapWithPresetSkeleton(messages, profile);
+    const finalMessages = wrapWithPresetSkeleton(messages, slotName);
     const temp = temperature ?? Number(profile.temperature ?? 0.7);
     const maxTok = maxTokens ?? Number(profile.maxTokens ?? 4096);
     const startedAt = Date.now();

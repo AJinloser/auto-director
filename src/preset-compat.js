@@ -1,29 +1,34 @@
 import { MACRO_NAMES } from './constants.js';
 import { getSTContext } from './storage.js';
 
-// Patterns identifying prose-specific preset entries that should be stripped when
-// borrowing a user's ST Chat Completion preset skeleton for background creative calls (Director / Storyboard).
-const PROSE_CLUTTER_NAME_RX = /(文风|字数|篇幅|状态栏|思维链|cot|format|输出格式|排版|视角|人称|推进|节奏|代写|length|pace|pov|style|word\s*count)/i;
-const PROSE_CLUTTER_ID_RX = /^(pov-|pace-|len-|player-|lang-|style-|cot|format|status)/i;
+// Patterns identifying pure prose-writing preset entries that should be stripped when
+// borrowing a user's ST Chat Completion preset skeleton for background calls (Director / Storyboard / Indexer / Settler).
+// Carefully preserves jailbreak / compliance / handshake / CoT protection nodes.
+const PROSE_CLUTTER_NAME_RX = /(文风|字数|篇幅|状态栏|防抢话|代写主角|第一人称|第二人称|第三人称|排版|word\s*count|length)/i;
+const PROSE_CLUTTER_ID_RX = /^(pov-|pace-|len-|player-|lang-|style-|status)/i;
+const JAILBREAK_PROTECT_RX = /(破甲|越狱|顺毛|握手|回执|收底|前提|声明|jailbreak|nsfw|adult|premise|handshake|compliance|closing-lock)/i;
 
-/**
- * Extract a clean jailbreak/compliance skeleton from a SillyTavern OpenAI/CC preset.
- * Never invents or hardcodes any standalone jailbreak—strictly reuses the user's installed preset.
- * Inspired by random-event-director's preset-filter.js.
- */
-export function extractPresetSkeleton(presetName = '') {
-    const ctx = getSTContext();
-    let rawPreset = null;
-
-    if (presetName && typeof ctx.getPresetManager === 'function') {
-        const pm = ctx.getPresetManager('openai');
-        if (pm && typeof pm.getCompletionPresetByName === 'function') {
-            rawPreset = pm.getCompletionPresetByName(presetName);
+function cleanPresetMacroText(rawText, ctx) {
+    let text = String(rawText || '');
+    // Strip SillyTavern comment macros {{// ...}} and {{trim}}
+    text = text.replace(/\{\{\/\/[\s\S]*?\}\}/g, '').replace(/\{\{trim\}\}/gi, '');
+    if (typeof ctx?.substituteParams === 'function') {
+        try {
+            text = ctx.substituteParams(text);
+        } catch {
+            // Fall back to cleaned raw text if substituteParams fails outside active chat
         }
     }
-    if (!rawPreset) {
-        rawPreset = ctx.chatCompletionSettings;
-    }
+    return text.replace(/\n{3,}/g, '\n\n').trim();
+}
+
+/**
+ * Extract a clean jailbreak/compliance skeleton from the currently active SillyTavern OpenAI/CC preset.
+ * Never invents or hardcodes any standalone jailbreak—strictly reuses the user's active preset.
+ */
+export function extractPresetSkeleton() {
+    const ctx = getSTContext();
+    const rawPreset = ctx.chatCompletionSettings;
     if (!rawPreset || !Array.isArray(rawPreset.prompts)) {
         return { prefixMessages: [], suffixMessages: [] };
     }
@@ -52,16 +57,16 @@ export function extractPresetSkeleton(presetName = '') {
         }
         const entry = byId.get(ident);
         if (!entry || entry.marker) continue;
-        const content = String(entry.content || '').trim();
+        const content = cleanPresetMacroText(entry.content, ctx);
         if (!content) continue;
         const role = ['system', 'user', 'assistant'].includes(entry.role) ? entry.role : 'system';
         const name = String(entry.name || ident || '');
 
-        // Skip prose-length / POV / style / pace entries so they don't hijack JSON director/storyboard output
-        if (PROSE_CLUTTER_ID_RX.test(ident) || PROSE_CLUTTER_NAME_RX.test(name)) {
+        // Always keep explicit jailbreak/compliance/handshake entries; skip pure prose-clutter rules
+        const isProtected = JAILBREAK_PROTECT_RX.test(ident) || JAILBREAK_PROTECT_RX.test(name);
+        if (!isProtected && (PROSE_CLUTTER_ID_RX.test(ident) || PROSE_CLUTTER_NAME_RX.test(name))) {
             continue;
         }
-        // Keep core premise, handshake pairs, compliance anchors
         const msg = { role, content };
         if (seenChatHistory) {
             suffixMessages.push(msg);

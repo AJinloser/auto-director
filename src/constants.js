@@ -152,6 +152,7 @@ export const DEFAULT_SETTINGS = {
     customStylePresets: [],
 
     // Cognitive-tier Model Routing
+    reusePresetSkeleton: true, // Unified for all background calls (director / storyboard / indexer / settler / summarizer)
     models: {
         frontier: {
             mode: 'st_pipeline', // 'st_pipeline' | 'direct_api'
@@ -161,19 +162,15 @@ export const DEFAULT_SETTINGS = {
             model: '',
             temperature: 0.9,
             maxTokens: 8192,
-            reusePresetSkeleton: true,
-            presetName: '',
         },
         utility: {
             mode: 'direct_api', // 'st_pipeline' | 'direct_api'
-            apiUrl: 'https://api.deepseek.com/v1',
+            apiUrl: '',
             apiKey: '',
             customHeaders: '',
-            model: 'deepseek-chat',
+            model: '',
             temperature: 0.25,
             maxTokens: 3000,
-            reusePresetSkeleton: false,
-            presetName: '',
         },
         slots: {
             director: 'frontier',

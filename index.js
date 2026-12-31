@@ -224,7 +224,7 @@ async function bootstrap() {
     }
 
     window.AutoDirector = {
-        version: '1.4.0',
+        version: '1.4.1',
         getSettings,
         saveSettings,
         getChatState,
@@ -265,7 +265,7 @@ async function bootstrap() {
         toggleDrawer,
     };
 
-    console.log('[AutoDirector] Extension v1.4.0 initialized cleanly.');
+    console.log('[AutoDirector] Extension v1.4.1 initialized cleanly.');
 }
 
 (function init() {

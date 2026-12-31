@@ -983,12 +983,11 @@ function renderModelsTab(el, settings, state) {
             <h4>创意核心档（卷大纲 / 章细纲 / 绘画导演）</h4>
             <label class="ad-label">调用通道</label>
             <select id="ad-f-mode" class="ad-select">
-                <option value="st_pipeline" ${f.mode === 'st_pipeline' ? 'selected' : ''}>复用酒馆管线（自动兼容呼噜预设与双马尾破甲插件）</option>
+                <option value="st_pipeline" ${f.mode === 'st_pipeline' ? 'selected' : ''}>复用酒馆管线（自动兼容当前预设与破甲插件）</option>
                 <option value="direct_api" ${f.mode === 'direct_api' ? 'selected' : ''}>直连 OpenAI 兼容端点</option>
             </select>
-            <label class="ad-switch-inline"><input type="checkbox" id="ad-f-preset" ${f.reusePresetSkeleton ? 'checked' : ''} /> 借壳复用当前酒馆预设破甲骨架（过滤正文文风/字数条目）</label>
-            <label class="ad-label">模型名（st_pipeline 留空则沿用酒馆主模型）</label>
-            <input id="ad-f-model" class="ad-input" value="${esc(f.model)}" placeholder="如 google/gemini-4-argon" />
+            <label class="ad-label">模型名（st_pipeline 留空则沿用酒馆当前模型）</label>
+            <input id="ad-f-model" class="ad-input" value="${esc(f.model)}" placeholder="留空沿用酒馆当前模型，或填指定模型名" />
             ${f.mode === 'direct_api' ? `
             <label class="ad-label">API URL</label><input id="ad-f-url" class="ad-input" value="${esc(f.apiUrl)}" />
             <label class="ad-label">API Key</label><input id="ad-f-key" type="password" class="ad-input" value="${esc(f.apiKey)}" />` : ''}
@@ -996,19 +995,22 @@ function renderModelsTab(el, settings, state) {
             <textarea id="ad-f-headers" class="ad-textarea" rows="2" placeholder="例：X-Title: AutoDirector">${esc(f.customHeaders || '')}</textarea>
         </div>
         <div class="ad-section">
-            <h4>轻量工具档（索引建库 / 活档案更新 / 记忆摘要）</h4>
+            <h4>轻量工具档（副模型：索引建库 / 活档案更新 / 记忆摘要）</h4>
             <select id="ad-u-mode" class="ad-select">
-                <option value="direct_api" ${u.mode === 'direct_api' ? 'selected' : ''}>直连高速低价端点（如 DeepSeek）</option>
-                <option value="st_pipeline" ${u.mode === 'st_pipeline' ? 'selected' : ''}>复用酒馆管线</option>
+                <option value="direct_api" ${u.mode === 'direct_api' ? 'selected' : ''}>直连副模型 OpenAI 兼容端点</option>
+                <option value="st_pipeline" ${u.mode === 'st_pipeline' ? 'selected' : ''}>复用酒馆管线（可填同渠道轻量副模型，自动兼容当前预设与破甲插件）</option>
             </select>
-            <label class="ad-label">API URL</label><input id="ad-u-url" class="ad-input" value="${esc(u.apiUrl)}" />
-            <label class="ad-label">API Key（留空则自动复用创意核心档）</label><input id="ad-u-key" type="password" class="ad-input" value="${esc(u.apiKey)}" />
-            <label class="ad-label">模型名</label><input id="ad-u-model" class="ad-input" value="${esc(u.model)}" />
+            ${u.mode === 'direct_api' ? `
+            <label class="ad-label">API URL</label><input id="ad-u-url" class="ad-input" value="${esc(u.apiUrl)}" placeholder="如 https://openrouter.ai/api/v1 或其它兼容端点" />
+            <label class="ad-label">API Key（留空则自动复用创意核心档）</label><input id="ad-u-key" type="password" class="ad-input" value="${esc(u.apiKey)}" />` : ''}
+            <label class="ad-label">副模型名（复用酒馆管线时可填同渠道轻量模型，留空则沿用酒馆当前模型）</label>
+            <input id="ad-u-model" class="ad-input" value="${esc(u.model)}" placeholder="如 deepseek-flash / 轻量副模型名" />
             <label class="ad-label">自定义请求头（可选，支持每行 <code>Key: Value</code> 或 JSON 对象）</label>
             <textarea id="ad-u-headers" class="ad-textarea" rows="2" placeholder="留空即不附加">${esc(u.customHeaders || '')}</textarea>
         </div>
         <div class="ad-section">
             <h4>主流预设兼容与 Prompt 诊断</h4>
+            <label class="ad-switch-inline"><input type="checkbox" id="ad-reuse-preset" ${settings.reusePresetSkeleton !== false ? 'checked' : ''} /> 后台调用统一借壳复用当前酒馆预设破甲骨架（涵盖导演 / 分镜 / 索引 / 活档案 / 摘要）</label>
             <div class="ad-row">
                 <label>静态层角色 <select id="ad-s-role" class="ad-select"><option value="system" ${settings.staticRole === 'system' ? 'selected' : ''}>system</option><option value="user" ${settings.staticRole === 'user' ? 'selected' : ''}>user</option></select></label>
                 <label>@D0动态层角色 <select id="ad-d-role" class="ad-select"><option value="user" ${settings.dynamicRole === 'user' ? 'selected' : ''}>user</option><option value="system" ${settings.dynamicRole === 'system' ? 'selected' : ''}>system</option></select></label>
@@ -1036,7 +1038,6 @@ function renderModelsTab(el, settings, state) {
     `;
 
     el.querySelector('#ad-f-mode')?.addEventListener('change', (e) => { f.mode = e.target.value; saveSettings(); renderDrawer(); });
-    el.querySelector('#ad-f-preset')?.addEventListener('change', (e) => { f.reusePresetSkeleton = e.target.checked; saveSettings(); });
     el.querySelector('#ad-f-model')?.addEventListener('change', (e) => { f.model = e.target.value; saveSettings(); });
     el.querySelector('#ad-f-url')?.addEventListener('change', (e) => { f.apiUrl = e.target.value; saveSettings(); });
     el.querySelector('#ad-f-key')?.addEventListener('change', (e) => { f.apiKey = e.target.value; saveSettings(); });
@@ -1046,6 +1047,7 @@ function renderModelsTab(el, settings, state) {
     el.querySelector('#ad-u-key')?.addEventListener('change', (e) => { u.apiKey = e.target.value; saveSettings(); });
     el.querySelector('#ad-u-model')?.addEventListener('change', (e) => { u.model = e.target.value; saveSettings(); });
     el.querySelector('#ad-u-headers')?.addEventListener('change', (e) => { u.customHeaders = e.target.value; saveSettings(); });
+    el.querySelector('#ad-reuse-preset')?.addEventListener('change', (e) => { settings.reusePresetSkeleton = e.target.checked; saveSettings(); });
     el.querySelector('#ad-s-role')?.addEventListener('change', (e) => { settings.staticRole = e.target.value; saveSettings(); });
     el.querySelector('#ad-d-role')?.addEventListener('change', (e) => { settings.dynamicRole = e.target.value; saveSettings(); });
 }
