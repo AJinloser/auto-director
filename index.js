@@ -14,11 +14,14 @@ import {
     getRenderedPromptBlocks,
     handleChatCompletionPromptReady,
     invalidateWorldbookCache,
+    planChapterOutline,
     planNextEpisode,
+    planVolumeOutline,
     refreshWorldbookView,
     replanFromInterrupt,
     requestStopAutoRun,
     runSingleBeat,
+    runSingleSection,
     startAutoRunLoop,
     unhideAllFoldedFloors,
     updateLivingDossierFromFloor,
@@ -31,7 +34,14 @@ import {
     renderStoryboardPanel,
 } from './src/storyboard-nai.js';
 import { initAutoDirectorUI, renderDrawer, toggleDrawer } from './src/ui.js';
-import { getPlotMode, listPlotModes } from './src/plot-modes.js';
+import {
+    PLOT_AXES,
+    PLOT_RECIPES,
+    STORY_SCALES,
+    composePlotFramework,
+    getPlotRecipe,
+    getStoryScale,
+} from './src/plot-framework.js';
 
 let _promptManagerRef = null;
 
@@ -40,7 +50,7 @@ async function tryImportPromptManager() {
         const oai = await import('../../../openai.js');
         if (oai?.promptManager) _promptManagerRef = oai.promptManager;
     } catch {
-        // Safe fallback: locatePromptAnchors falls back to content/structure anchoring
+        // Fallback handled inside locatePromptAnchors
     }
 }
 
@@ -51,7 +61,6 @@ async function bootstrap() {
     await tryImportPromptManager();
     getSettings();
 
-    // Register optional preset macro slots: {{ad_lore}}, {{ad_memory}}, {{ad_style}}, {{ad_director}}
     registerAutoDirectorMacros((key) => {
         const blocks = getRenderedPromptBlocks();
         if (key === 'lore') return blocks.lore;
@@ -61,7 +70,6 @@ async function bootstrap() {
         return '';
     });
 
-    // 1. Suppress native keyword-triggered World Info for managed books cleanly
     if (eventTypes.WORLDINFO_ENTRIES_LOADED) {
         eventSource.on(eventTypes.WORLDINFO_ENTRIES_LOADED, async (payload) => {
             try {
@@ -72,7 +80,6 @@ async function bootstrap() {
         });
     }
 
-    // 2. Prefix-cache-friendly Static/Dynamic prompt injection
     if (eventTypes.CHAT_COMPLETION_PROMPT_READY) {
         eventSource.on(eventTypes.CHAT_COMPLETION_PROMPT_READY, async (eventData) => {
             try {
@@ -83,13 +90,11 @@ async function bootstrap() {
         });
     }
 
-    // 3. Chat switch & Character switch synchronization
     if (eventTypes.CHAT_CHANGED) {
         eventSource.on(eventTypes.CHAT_CHANGED, async () => {
             invalidateWorldbookCache();
             getChatState();
             renderDrawer();
-            // Remount saved illustrations for visible floors
             const state = getChatState();
             for (const fIdx of Object.keys(state.illustrations || {})) {
                 mountFloorIllustrationsInDOM(Number(fIdx)).catch(() => {});
@@ -97,7 +102,6 @@ async function bootstrap() {
         });
     }
 
-    // 4. Swipe & Delete rollback synced to (floorIndex, swipeId)
     if (eventTypes.MESSAGE_SWIPED) {
         eventSource.on(eventTypes.MESSAGE_SWIPED, async (floorIndex) => {
             const msg = ctx.chat?.[floorIndex];
@@ -120,14 +124,12 @@ async function bootstrap() {
         });
     }
 
-    // 5. Re-mount persisted inline illustrations whenever a message DOM renders
     if (eventTypes.MESSAGE_RENDERED) {
         eventSource.on(eventTypes.MESSAGE_RENDERED, (floorIndex) => {
             mountFloorIllustrationsInDOM(floorIndex).catch(() => {});
         });
     }
 
-    // 6. User manual interrupt: if user sends a real message mid-auto-run, pause & allow re-plan
     if (eventTypes.MESSAGE_SENT) {
         eventSource.on(eventTypes.MESSAGE_SENT, async (floorIndex) => {
             const msg = ctx.chat?.[floorIndex];
@@ -139,10 +141,8 @@ async function bootstrap() {
         });
     }
 
-    // Initialize Drawer UI once DOM is ready
     initAutoDirectorUI();
 
-    // Register slash command /ad
     if (typeof ctx.registerSlashCommand === 'function') {
         ctx.registerSlashCommand(
             'ad',
@@ -150,31 +150,38 @@ async function bootstrap() {
                 const cmd = String(value || '').trim().toLowerCase();
                 if (cmd === 'run') await startAutoRunLoop({ onStoryboardHook: (f) => illustrateFloor(f) });
                 else if (cmd === 'stop') requestStopAutoRun();
-                else if (cmd === 'beat') await runSingleBeat({ onStoryboardHook: (f) => illustrateFloor(f) });
-                else if (cmd === 'plan') await planNextEpisode();
+                else if (cmd === 'section' || cmd === 'beat') await runSingleSection({ onStoryboardHook: (f) => illustrateFloor(f) });
+                else if (cmd === 'volume') await planVolumeOutline();
+                else if (cmd === 'plan') await planChapterOutline();
                 else toggleDrawer();
                 return '';
             },
             [],
-            'AutoDirector 控制命令：/ad [open|plan|beat|run|stop]',
+            'AutoDirector 控制命令：/ad [open|volume|plan|section|run|stop]',
             true,
             true,
         );
     }
 
-    // Expose clean programmatic API on window for console debugging & automated E2E verification
     window.AutoDirector = {
-        version: '1.1.0',
+        version: '1.2.0',
         getSettings,
         saveSettings,
         getChatState,
         saveChatState,
         resetChatState,
-        listPlotModes,
-        getPlotMode,
+        STORY_SCALES,
+        PLOT_AXES,
+        PLOT_RECIPES,
+        getStoryScale,
+        getPlotRecipe,
+        composePlotFramework,
         refreshWorldbookView,
+        planVolumeOutline,
+        planChapterOutline,
         planNextEpisode,
         replanFromInterrupt,
+        runSingleSection: (opts = {}) => runSingleSection({ onStoryboardHook: (f) => illustrateFloor(f), ...opts }),
         runSingleBeat: (opts = {}) => runSingleBeat({ onStoryboardHook: (f) => illustrateFloor(f), ...opts }),
         startAutoRunLoop: (opts = {}) => startAutoRunLoop({ onStoryboardHook: (f) => illustrateFloor(f), ...opts }),
         requestStopAutoRun,
@@ -189,10 +196,9 @@ async function bootstrap() {
         toggleDrawer,
     };
 
-    console.log('[AutoDirector] Extension initialized cleanly.');
+    console.log('[AutoDirector] Extension v1.2.0 initialized cleanly.');
 }
 
-// Wait for SillyTavern APP_READY or run immediately if already loaded
 (function init() {
     if (typeof jQuery !== 'undefined') {
         jQuery(async () => {

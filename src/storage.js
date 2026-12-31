@@ -1,4 +1,5 @@
 import { EXT_ID, DB_NAME, DB_VERSION, DEFAULT_SETTINGS, createEmptyChatState } from './constants.js';
+import { migrateLegacyPlotSettings } from './plot-framework.js';
 
 let _dbPromise = null;
 
@@ -78,6 +79,29 @@ function fillDefaultsInPlace(target, defaults) {
     return target;
 }
 
+function normalizeEpisodeInPlace(ep) {
+    if (!ep || typeof ep !== 'object') return;
+    if (!ep.chapter_title && ep.episode_title) ep.chapter_title = ep.episode_title;
+    if (!ep.chapter_summary && ep.episode_premise) ep.chapter_summary = ep.episode_premise;
+    if (!ep.dossier_impact_goal && ep.world_impact_goal) ep.dossier_impact_goal = ep.world_impact_goal;
+    if (!Array.isArray(ep.sections) && Array.isArray(ep.beats)) {
+        ep.sections = ep.beats.map((b, i) => ({
+            section_number: b.beat_number || i + 1,
+            section_title: b.beat_title || `第 ${i + 1} 节`,
+            pov: b.pov || '',
+            location_and_cast: b.scene_setting || '',
+            plot_content: [b.scene_goal, b.obstacle_and_twist].filter(Boolean).join(' '),
+            continuity_notes: b.required_continuity || '',
+            style_modules: Array.isArray(b.style_modules) ? b.style_modules : [],
+            auto_user_action: b.auto_user_action || '',
+        }));
+    }
+    if (ep.sectionIndex === undefined && ep.beatIndex !== undefined) {
+        ep.sectionIndex = Number(ep.beatIndex) || 0;
+    }
+    if (ep.sectionIndex === undefined) ep.sectionIndex = 0;
+}
+
 export function getSTContext() {
     if (typeof SillyTavern === 'undefined' || !SillyTavern.getContext) {
         throw new Error('[AutoDirector] SillyTavern.getContext() is unavailable.');
@@ -90,7 +114,12 @@ export function getSettings() {
     if (!ctx.extensionSettings[EXT_ID]) {
         ctx.extensionSettings[EXT_ID] = structuredClone(DEFAULT_SETTINGS);
     } else {
-        fillDefaultsInPlace(ctx.extensionSettings[EXT_ID], DEFAULT_SETTINGS);
+        const cur = ctx.extensionSettings[EXT_ID];
+        migrateLegacyPlotSettings(cur);
+        if (cur.targetSectionsPerChapter === undefined && cur.targetBeatsPerEpisode !== undefined) {
+            cur.targetSectionsPerChapter = Number(cur.targetBeatsPerEpisode) || 4;
+        }
+        fillDefaultsInPlace(cur, DEFAULT_SETTINGS);
     }
     return ctx.extensionSettings[EXT_ID];
 }
@@ -106,7 +135,22 @@ export function getChatState() {
     if (!ctx.chatMetadata[EXT_ID] || typeof ctx.chatMetadata[EXT_ID] !== 'object') {
         ctx.chatMetadata[EXT_ID] = createEmptyChatState();
     } else {
-        fillDefaultsInPlace(ctx.chatMetadata[EXT_ID], createEmptyChatState());
+        const st = ctx.chatMetadata[EXT_ID];
+        if (!st.volumeOutline && st.volumeBlueprint) {
+            st.volumeOutline = {
+                scale_mode: 'long_serial',
+                volume_title: st.volumeBlueprint.volume_title || '',
+                core_premise: st.volumeBlueprint.macro_arc || '',
+                lore_anchor_plan: { focus_lore_ids: [], world_extension_direction: '' },
+                cast_arcs: [],
+                chapter_roadmap: [],
+                ending_and_hooks: Array.isArray(st.volumeBlueprint.upcoming_hooks)
+                    ? st.volumeBlueprint.upcoming_hooks.join('；')
+                    : '',
+            };
+        }
+        fillDefaultsInPlace(st, createEmptyChatState());
+        normalizeEpisodeInPlace(st.currentEpisode);
     }
     return ctx.chatMetadata[EXT_ID];
 }
@@ -128,22 +172,21 @@ export function resetChatState() {
     return getChatState();
 }
 
-// Snapshot key bound to (floorIndex, swipeId) for clean Swipe / Delete / Branch rollback
 export function captureFloorSnapshot(floorIndex, swipeId = 0) {
     const state = getChatState();
     const key = `${floorIndex}:${swipeId}`;
     state.snapshots[key] = {
         ts: Date.now(),
+        volumeNumber: state.volumeNumber,
+        volumeOutline: structuredClone(state.volumeOutline),
         episodeNumber: state.episodeNumber,
         turnCount: state.turnCount,
-        volumeBlueprint: structuredClone(state.volumeBlueprint),
         currentEpisode: structuredClone(state.currentEpisode),
         livingDossier: state.livingDossier,
         episodeSummaries: structuredClone(state.episodeSummaries),
         volumeMetaSummaries: structuredClone(state.volumeMetaSummaries),
         loreCooldowns: structuredClone(state.loreCooldowns),
     };
-    // Keep snapshots bounded to last 60 floor-swipes
     const keys = Object.keys(state.snapshots);
     if (keys.length > 60) {
         keys.sort((a, b) => (state.snapshots[a]?.ts || 0) - (state.snapshots[b]?.ts || 0));
@@ -158,7 +201,6 @@ export function restoreFloorSnapshot(floorIndex, swipeId = 0) {
     const exactKey = `${floorIndex}:${swipeId}`;
     let snap = state.snapshots[exactKey];
     if (!snap) {
-        // Find nearest snapshot <= floorIndex
         const candidates = Object.entries(state.snapshots)
             .map(([k, v]) => {
                 const [f] = k.split(':').map(Number);
@@ -169,10 +211,12 @@ export function restoreFloorSnapshot(floorIndex, swipeId = 0) {
         snap = candidates[0]?.v ?? null;
     }
     if (!snap) return false;
+    state.volumeNumber = snap.volumeNumber ?? state.volumeNumber;
+    state.volumeOutline = structuredClone(snap.volumeOutline ?? null);
     state.episodeNumber = snap.episodeNumber;
     state.turnCount = snap.turnCount;
-    state.volumeBlueprint = structuredClone(snap.volumeBlueprint);
     state.currentEpisode = structuredClone(snap.currentEpisode);
+    normalizeEpisodeInPlace(state.currentEpisode);
     state.livingDossier = snap.livingDossier;
     state.episodeSummaries = structuredClone(snap.episodeSummaries);
     state.volumeMetaSummaries = structuredClone(snap.volumeMetaSummaries);

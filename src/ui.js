@@ -9,11 +9,11 @@ import {
 import {
     getCachedWorldbookView,
     onStatusChange,
-    planNextEpisode,
+    planChapterOutline,
+    planVolumeOutline,
     refreshWorldbookView,
-    replanFromInterrupt,
     requestStopAutoRun,
-    runSingleBeat,
+    runSingleSection,
     startAutoRunLoop,
     unhideAllFoldedFloors,
 } from './director-engine.js';
@@ -24,7 +24,17 @@ import {
     upsertCustomStylePreset,
 } from './style-engine.js';
 import { illustrateFloor, planFloorStoryboard } from './storyboard-nai.js';
-import { CUSTOM_PLOT_MODE_ID, listPlotModes, resolvePlotModeConfig } from './plot-modes.js';
+import {
+    AUTO_OPTION_ID,
+    CUSTOM_RECIPE_ID,
+    PLOT_AXES,
+    PLOT_RECIPES,
+    STORY_SCALES,
+    composePlotFramework,
+    detectMatchingRecipe,
+    getPlotRecipe,
+    getStoryScale,
+} from './plot-framework.js';
 
 let _drawerEl = null;
 let _activeTab = 'director';
@@ -41,7 +51,6 @@ function esc(s) {
 export function initAutoDirectorUI() {
     if (document.getElementById('ad-drawer-root')) return;
 
-    // Floating toggle pill in extensions bar or top-right fallback (never touches #chat virtual DOM!)
     const toggleBtn = document.createElement('button');
     toggleBtn.id = 'ad-fab-btn';
     toggleBtn.type = 'button';
@@ -65,7 +74,6 @@ export function initAutoDirectorUI() {
         }
     });
 
-    // Add entry inside ST Extensions settings panel too
     const extContainer = document.getElementById('extensions_settings2') || document.getElementById('extensions_settings');
     if (extContainer && !document.getElementById('ad-st-settings-stub')) {
         const stub = document.createElement('div');
@@ -149,79 +157,166 @@ export async function renderDrawer() {
 }
 
 function renderDirectorTab(el, settings, state) {
+    const vol = state.volumeOutline;
     const ep = state.currentEpisode;
-    const plotModes = listPlotModes();
-    const activeMode = resolvePlotModeConfig(settings);
-    const beatsHtml = ep?.beats?.length
-        ? ep.beats.map((b, i) => {
-            const cls = i < ep.beatIndex ? 'done' : i === ep.beatIndex ? 'current' : 'pending';
+    const fw = composePlotFramework(settings);
+    const activeRecipeId = detectMatchingRecipe(settings.storyScale, settings.plotAxes);
+    const activeScale = getStoryScale(settings.storyScale);
+
+    const sectionsHtml = ep?.sections?.length
+        ? ep.sections.map((s, i) => {
+            const cls = i < ep.sectionIndex ? 'done' : i === ep.sectionIndex ? 'current' : 'pending';
+            const badgeText = cls === 'done' ? '已写' : cls === 'current' ? '当前节' : '待写';
             return `
                 <div class="ad-beat-card ${cls}">
                     <div class="ad-beat-head">
-                        <span>第 ${i + 1} 拍 · ${esc(b.beat_title)}</span>
-                        <span class="ad-badge">${esc(b.stage_intensity || cls)}</span>
+                        <span>第 ${s.section_number || i + 1} 节 · ${esc(s.section_title)}</span>
+                        <span class="ad-badge">${badgeText}</span>
                     </div>
-                    <div class="ad-beat-meta">视角：${esc(b.pov)} | 文风：${esc((b.style_modules || []).join(', ') || '默认')}</div>
-                    <div class="ad-beat-desc">${esc(b.scene_goal)}</div>
-                    <div class="ad-beat-stop"><b>停笔边界：</b>${esc(b.stop_line)}</div>
+                    <div class="ad-beat-meta">视角：${esc(s.pov)} ｜ 舞台：${esc(s.location_and_cast)}</div>
+                    ${(s.style_modules || []).length ? `<div class="ad-beat-meta">文风模块：${esc(s.style_modules.join(', '))}</div>` : ''}
+                    <div class="ad-beat-desc">${esc(s.plot_content)}</div>
+                    ${s.continuity_notes ? `<div class="ad-beat-stop"><b>连续性要点：</b>${esc(s.continuity_notes)}</div>` : ''}
                 </div>
             `;
         }).join('')
-        : '<div class="ad-empty">尚未策划当前章节。点击「仅策划本章」或「一键全自动连载」即可开始。</div>';
+        : '<div class="ad-empty">尚未生成本章细纲。点击「📋 策划本章细纲」或「▶ 一键全自动连载」开始。</div>';
+
+    const volumeHtml = vol
+        ? `
+        <details class="ad-section ad-details" open>
+            <summary class="ad-details-sum">
+                <b>《${esc(vol.volume_title)}》</b>
+                <span class="ad-badge">${vol.scale_mode === 'short_medium' ? '中短篇闭环' : `长篇 · 第 ${vol.volume_number || 1} 卷`}</span>
+            </summary>
+            <p class="ad-small"><b>核心主轴：</b>${esc(vol.core_premise)}</p>
+            ${vol.lore_anchor_plan?.focus_lore_ids?.length ? `<p class="ad-small"><b>卷级核心世界书：</b>${esc(vol.lore_anchor_plan.focus_lore_ids.join('、'))}</p>` : ''}
+            ${vol.lore_anchor_plan?.world_extension_direction ? `<p class="ad-small"><b>玩法与生态延展：</b>${esc(vol.lore_anchor_plan.world_extension_direction)}</p>` : ''}
+            ${vol.cast_arcs?.length ? `
+            <div class="ad-subblock">
+                <div class="ad-label">人物弧光（${vol.cast_arcs.length}）</div>
+                ${vol.cast_arcs.map((c) => `<div class="ad-small">• <b>${esc(c.name)}</b>（${esc(c.role_in_arc)}）：${esc(c.start_to_end_arc)}</div>`).join('')}
+            </div>` : ''}
+            ${vol.chapter_roadmap?.length ? `
+            <div class="ad-subblock">
+                <div class="ad-label">分章路线图（${vol.chapter_roadmap.length} 章）</div>
+                ${vol.chapter_roadmap.map((r) => `<div class="ad-small">• <b>第 ${r.chapter_number} 章 [${esc(r.stage)}]</b>${r.progression_tier ? ` <span class="ad-badge">${esc(r.progression_tier)}</span>` : ''}：${esc(r.mission)}${r.carryover_leverage ? ` <i>→ 杠杆：${esc(r.carryover_leverage)}</i>` : ''}</div>`).join('')}
+            </div>` : ''}
+            ${vol.ending_and_hooks ? `<p class="ad-small"><b>收束与引线：</b>${esc(vol.ending_and_hooks)}</p>` : ''}
+        </details>`
+        : '';
 
     el.innerHTML = `
         <div class="ad-section">
-            <label class="ad-label">剧情导演模式（按章节随时切换）</label>
-            <select id="ad-plot-mode" class="ad-select">
-                ${plotModes.map((m) => `<option value="${esc(m.id)}" ${settings.plotMode === m.id ? 'selected' : ''}>${esc(m.name)}（${esc(m.shortTag)}）</option>`).join('')}
+            <div class="ad-row ad-row-between">
+                <label class="ad-label">篇幅体量</label>
+                <div class="ad-scale-pills">
+                    ${STORY_SCALES.map((sc) => `
+                        <button type="button" class="ad-scale-pill ${settings.storyScale === sc.id ? 'active' : ''}" data-scale="${esc(sc.id)}" title="${esc(sc.summary)}">${esc(sc.name)}</button>
+                    `).join('')}
+                </div>
+            </div>
+            <p class="ad-small">${esc(activeScale.summary)}</p>
+
+            <label class="ad-label">一键快捷配方（选后可在下方自由微调任意维度）</label>
+            <select id="ad-plot-recipe" class="ad-select">
+                ${PLOT_RECIPES.map((r) => `<option value="${esc(r.id)}" ${activeRecipeId === r.id ? 'selected' : ''}>${esc(r.name)}</option>`).join('')}
+                <option value="${CUSTOM_RECIPE_ID}" ${activeRecipeId === CUSTOM_RECIPE_ID ? 'selected' : ''}>自由组合（自定义 6 维配置）</option>
             </select>
-            <p class="ad-small">${esc(activeMode.description)}</p>
-            ${settings.plotMode === CUSTOM_PLOT_MODE_ID ? `
-            <label class="ad-label">自定义导演范式规则（叙事驱动、选调偏好与节奏结构）</label>
-            <textarea id="ad-custom-plot-mode" class="ad-textarea" rows="4" placeholder="例如：轻松日常喜剧路线，侧重探索学院社团秘密与角色间的误会反差...">${esc(settings.customPlotModePrompt)}</textarea>` : ''}
-            <label class="ad-label">初始方向 / 许愿提示（可选，留空则完全按所选剧情模式自由原创）</label>
-            <textarea id="ad-wish" class="ad-textarea" rows="2" placeholder="例如：从某座浮空学院的新生资格考核切入，或留空完全由导演发挥...">${esc(state.initialWish)}</textarea>
+
+            <div class="ad-axis-grid">
+                ${PLOT_AXES.map((axis) => {
+                    const curVal = settings.plotAxes?.[axis.key] || AUTO_OPTION_ID;
+                    const curOpt = axis.options.find((o) => o.id === curVal) || axis.options[0];
+                    return `
+                        <div class="ad-axis-item">
+                            <label class="ad-label">${esc(axis.label)}</label>
+                            <select class="ad-select ad-axis-select" data-axis="${esc(axis.key)}" title="${esc(curOpt.brief)}">
+                                ${axis.options.map((o) => `<option value="${esc(o.id)}" ${curVal === o.id ? 'selected' : ''}>${esc(o.name)}</option>`).join('')}
+                            </select>
+                            <div class="ad-axis-brief">${esc(curOpt.brief)}</div>
+                        </div>
+                    `;
+                }).join('')}
+            </div>
+
+            <label class="ad-label">补充剧情偏好 / 方向许愿（可选，留空由导演按上述 6 维自由原创）</label>
+            <textarea id="ad-wish" class="ad-textarea" rows="2" placeholder="可选：输入想切入的舞台、人物或特殊偏好，留空则完全自动原创...">${esc(state.initialWish)}</textarea>
+
             <div class="ad-row">
                 <label>推进模式
                     <select id="ad-run-mode" class="ad-select">
-                        <option value="pure_novel" ${settings.autoRunMode === 'pure_novel' ? 'selected' : ''}>纯小说连载（无垃圾User气泡）</option>
+                        <option value="pure_novel" ${settings.autoRunMode === 'pure_novel' ? 'selected' : ''}>纯小说连载（无User气泡）</option>
                         <option value="auto_user" ${settings.autoRunMode === 'auto_user' ? 'selected' : ''}>自动代演主角</option>
                         <option value="co_create" ${settings.autoRunMode === 'co_create' ? 'selected' : ''}>半自动共创（每章停顿）</option>
                     </select>
                 </label>
-                <label>每章拍数 <input id="ad-beats-num" type="number" min="3" max="10" value="${settings.targetBeatsPerEpisode}" class="ad-num" /></label>
+                <label>${settings.storyScale === 'short_medium' ? '全篇章数' : '每卷章数'}
+                    <input id="ad-vol-chaps" type="number" min="${activeScale.minChapters}" max="${activeScale.maxChapters}" value="${fw.targetChapters}" class="ad-num" />
+                </label>
+                <label>每章分节 <input id="ad-sec-num" type="number" min="2" max="8" value="${settings.targetSectionsPerChapter}" class="ad-num" /></label>
                 <label>连载章数 <input id="ad-ep-num" type="number" min="1" max="20" value="${settings.targetEpisodes}" class="ad-num" /></label>
             </div>
+
             <div class="ad-btn-group">
                 <button type="button" class="ad-btn primary" id="ad-btn-autorun">${state.running ? '连载中...' : '▶ 一键全自动连载'}</button>
-                <button type="button" class="ad-btn" id="ad-btn-onebeat">⏭ 执行下一拍</button>
-                <button type="button" class="ad-btn" id="ad-btn-plan">📋 策划本章</button>
+                <button type="button" class="ad-btn" id="ad-btn-onesec">⏭ 写下一节</button>
+                <button type="button" class="ad-btn" id="ad-btn-plan-vol">🗺️ 策划卷大纲</button>
+                <button type="button" class="ad-btn" id="ad-btn-plan-chap">📋 策划本章细纲</button>
                 <button type="button" class="ad-btn danger" id="ad-btn-stop">⏹ 暂停</button>
-                <button type="button" class="ad-btn" id="ad-btn-reset">🗑️ 重置本聊进度</button>
+                <button type="button" class="ad-btn" id="ad-btn-reset">🗑️ 重置本聊</button>
             </div>
         </div>
-        ${state.volumeBlueprint ? `
+
+        ${volumeHtml}
+
         <div class="ad-section">
-            <h4>卷级蓝图：${esc(state.volumeBlueprint.volume_title || '')}</h4>
-            <p class="ad-small">${esc(state.volumeBlueprint.macro_arc || '')}</p>
-        </div>` : ''}
-        <div class="ad-section">
-            <h4>当前章剧本：${esc(ep?.episode_title || '未启动')} ${ep?.plot_mode_name ? `<span class="ad-badge">${esc(ep.plot_mode_name)}</span>` : ''}</h4>
-            ${ep ? `<p class="ad-small"><b>选调世界书：</b>${esc((ep.selected_lore_ids || []).join('、') || '无')}</p>
-            <p class="ad-small"><b>创新构思：</b>${esc(ep.episode_premise || '')}</p>
-            ${ep.gameplay_expansion_notes ? `<p class="ad-small"><b>玩法与生态扩展：</b>${esc(ep.gameplay_expansion_notes)}</p>` : ''}` : ''}
-            <div class="ad-beats-list">${beatsHtml}</div>
+            <h4>当前章细纲：${esc(ep?.chapter_title || '未启动')} ${ep?.framework_label ? `<span class="ad-badge">${esc(ep.framework_label)}</span>` : ''}</h4>
+            ${ep ? `
+                <p class="ad-small"><b>选调世界书（${(ep.selected_lore_ids || []).length}）：</b>${esc((ep.selected_lore_ids || []).join('、') || '无')}</p>
+                <p class="ad-small"><b>本章脉络：</b>${esc(ep.chapter_summary || '')}</p>
+                ${ep.lore_fusion_and_innovation ? `<p class="ad-small"><b>跨维融合与玩法创新：</b>${esc(ep.lore_fusion_and_innovation)}</p>` : ''}
+                ${ep.tension_and_contrast_design ? `<p class="ad-small"><b>戏剧张力与信息差：</b>${esc(ep.tension_and_contrast_design)}</p>` : ''}
+                ${ep.dossier_impact_goal ? `<p class="ad-small"><b>活档案不可逆变化：</b>${esc(ep.dossier_impact_goal)}</p>` : ''}
+                ${ep.next_chapter_hook ? `<p class="ad-small"><b>章末接力引线：</b>${esc(ep.next_chapter_hook)}</p>` : ''}
+            ` : ''}
+            <div class="ad-beats-list">${sectionsHtml}</div>
         </div>
     `;
 
-    el.querySelector('#ad-plot-mode')?.addEventListener('change', (e) => {
-        settings.plotMode = e.target.value;
+    el.querySelectorAll('.ad-scale-pill').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const sc = getStoryScale(btn.dataset.scale);
+            settings.storyScale = sc.id;
+            settings.targetVolumeChapters = sc.defaultChapters;
+            settings.plotRecipe = detectMatchingRecipe(settings.storyScale, settings.plotAxes);
+            saveSettings();
+            renderDrawer();
+        });
+    });
+
+    el.querySelector('#ad-plot-recipe')?.addEventListener('change', (e) => {
+        const rec = getPlotRecipe(e.target.value);
+        if (rec) {
+            settings.plotRecipe = rec.id;
+            settings.storyScale = rec.scale;
+            settings.targetVolumeChapters = getStoryScale(rec.scale).defaultChapters;
+            settings.plotAxes = { ...rec.axes };
+        } else {
+            settings.plotRecipe = CUSTOM_RECIPE_ID;
+        }
         saveSettings();
         renderDrawer();
     });
-    el.querySelector('#ad-custom-plot-mode')?.addEventListener('change', (e) => {
-        settings.customPlotModePrompt = e.target.value;
-        saveSettings();
+
+    el.querySelectorAll('.ad-axis-select').forEach((sel) => {
+        sel.addEventListener('change', () => {
+            if (!settings.plotAxes) settings.plotAxes = {};
+            settings.plotAxes[sel.dataset.axis] = sel.value;
+            settings.plotRecipe = detectMatchingRecipe(settings.storyScale, settings.plotAxes);
+            saveSettings();
+            renderDrawer();
+        });
     });
 
     el.querySelector('#ad-wish')?.addEventListener('change', (e) => {
@@ -232,8 +327,13 @@ function renderDirectorTab(el, settings, state) {
         settings.autoRunMode = e.target.value;
         saveSettings();
     });
-    el.querySelector('#ad-beats-num')?.addEventListener('change', (e) => {
-        settings.targetBeatsPerEpisode = Math.max(3, Math.min(10, Number(e.target.value) || 5));
+    el.querySelector('#ad-vol-chaps')?.addEventListener('change', (e) => {
+        const sc = getStoryScale(settings.storyScale);
+        settings.targetVolumeChapters = Math.max(sc.minChapters, Math.min(sc.maxChapters, Number(e.target.value) || sc.defaultChapters));
+        saveSettings();
+    });
+    el.querySelector('#ad-sec-num')?.addEventListener('change', (e) => {
+        settings.targetSectionsPerChapter = Math.max(2, Math.min(8, Number(e.target.value) || 4));
         saveSettings();
     });
     el.querySelector('#ad-ep-num')?.addEventListener('change', (e) => {
@@ -241,17 +341,25 @@ function renderDirectorTab(el, settings, state) {
         saveSettings();
     });
 
-    el.querySelector('#ad-btn-plan')?.addEventListener('click', async () => {
+    el.querySelector('#ad-btn-plan-vol')?.addEventListener('click', async () => {
         try {
-            await planNextEpisode();
+            await planVolumeOutline();
             renderDrawer();
         } catch (err) {
-            alert(`策划失败：${err.message}`);
+            alert(`卷大纲策划失败：${err.message}`);
         }
     });
-    el.querySelector('#ad-btn-onebeat')?.addEventListener('click', async () => {
+    el.querySelector('#ad-btn-plan-chap')?.addEventListener('click', async () => {
         try {
-            await runSingleBeat({ onStoryboardHook: (f) => illustrateFloor(f) });
+            await planChapterOutline();
+            renderDrawer();
+        } catch (err) {
+            alert(`章细纲策划失败：${err.message}`);
+        }
+    });
+    el.querySelector('#ad-btn-onesec')?.addEventListener('click', async () => {
+        try {
+            await runSingleSection({ onStoryboardHook: (f) => illustrateFloor(f) });
             renderDrawer();
         } catch (err) {
             alert(`执笔失败：${err.message}`);
@@ -268,7 +376,7 @@ function renderDirectorTab(el, settings, state) {
     });
     el.querySelector('#ad-btn-stop')?.addEventListener('click', () => requestStopAutoRun());
     el.querySelector('#ad-btn-reset')?.addEventListener('click', async () => {
-        if (!confirm('确认清空当前聊天的导演大纲、活档案与摘要？（不会删除聊天楼层）')) return;
+        if (!confirm('确认清空当前聊天的卷大纲、章细纲、活档案与摘要？（不会删除聊天楼层）')) return;
         resetChatState();
         await saveChatState(true);
         renderDrawer();
@@ -395,7 +503,7 @@ function renderStyleTab(el, settings) {
         <div class="ad-section">
             <label class="ad-label">文风引擎模式</label>
             <select id="ad-style-mode" class="ad-select">
-                <option value="modular" ${settings.styleMode === 'modular' ? 'selected' : ''}>模块化导演联动（底盘常驻 + 导演按拍点选）</option>
+                <option value="modular" ${settings.styleMode === 'modular' ? 'selected' : ''}>模块化导演联动（底盘常驻 + 导演按节点选）</option>
                 <option value="simple" ${settings.styleMode === 'simple' ? 'selected' : ''}>整块直通模式（单块常驻文风）</option>
                 <option value="off" ${settings.styleMode === 'off' ? 'selected' : ''}>关闭（完全沿用外部酒馆预设文风）</option>
             </select>
@@ -411,7 +519,7 @@ function renderStyleTab(el, settings) {
             <select id="ad-style-preset" class="ad-select">
                 ${presets.map((p) => `<option value="${esc(p.id)}" ${p.id === active?.id ? 'selected' : ''}>${esc(p.name)} (${(p.modules || []).length}模块)</option>`).join('')}
             </select>
-            <p class="ad-small">${esc(active?.description || '')} | 底盘 ${active?.baseVoice?.length || 0} 字</p>
+            <p class="ad-small">${esc(active?.description || '')} ｜ 底盘 ${active?.baseVoice?.length || 0} 字</p>
             <div class="ad-btn-group">
                 <button type="button" class="ad-btn" id="ad-export-style">导出当前预设 JSON</button>
                 <button type="button" class="ad-btn" id="ad-import-style">导入预设 JSON</button>
@@ -473,7 +581,7 @@ function renderStoryboardTab(el, settings) {
         <div class="ad-section">
             <div class="ad-row">
                 <label class="ad-switch-inline"><input type="checkbox" id="ad-sb-enable" ${sb.enabled ? 'checked' : ''} /> 启用绘画导演</label>
-                <label class="ad-switch-inline"><input type="checkbox" id="ad-sb-auto" ${sb.autoTriggerAfterBeat ? 'checked' : ''} /> 每拍正文后自动分镜出图</label>
+                <label class="ad-switch-inline"><input type="checkbox" id="ad-sb-auto" ${sb.autoTriggerAfterBeat ? 'checked' : ''} /> 每节正文后自动分镜出图</label>
             </div>
             <div class="ad-row">
                 <label>单楼最少 <input id="ad-sb-min" type="number" min="0" max="6" value="${sb.minPanelsPerFloor}" class="ad-num" /> 张</label>
@@ -548,7 +656,7 @@ function renderModelsTab(el, settings, state) {
 
     el.innerHTML = `
         <div class="ad-section">
-            <h4>创意核心档（导演策划 / 绘画导演）</h4>
+            <h4>创意核心档（卷大纲 / 章细纲 / 绘画导演）</h4>
             <label class="ad-label">调用通道</label>
             <select id="ad-f-mode" class="ad-select">
                 <option value="st_pipeline" ${f.mode === 'st_pipeline' ? 'selected' : ''}>复用酒馆管线（自动兼容呼噜预设与双马尾破甲插件）</option>
@@ -587,7 +695,7 @@ function renderModelsTab(el, settings, state) {
     el.querySelector('#ad-f-model')?.addEventListener('change', (e) => { f.model = e.target.value; saveSettings(); });
     el.querySelector('#ad-f-url')?.addEventListener('change', (e) => { f.apiUrl = e.target.value; saveSettings(); });
     el.querySelector('#ad-f-key')?.addEventListener('change', (e) => { f.apiKey = e.target.value; saveSettings(); });
-    el.querySelector('#ad-u-mode')?.addEventListener('change', (e) => { u.mode = e.target.value; saveSettings(); });
+    el.querySelector('#ad-u-mode')?.addEventListener('change', (e) => { u.mode = e.target.value; saveSettings(); renderDrawer(); });
     el.querySelector('#ad-u-url')?.addEventListener('change', (e) => { u.apiUrl = e.target.value; saveSettings(); });
     el.querySelector('#ad-u-key')?.addEventListener('change', (e) => { u.apiKey = e.target.value; saveSettings(); });
     el.querySelector('#ad-u-model')?.addEventListener('change', (e) => { u.model = e.target.value; saveSettings(); });

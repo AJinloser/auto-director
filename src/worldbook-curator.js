@@ -315,6 +315,56 @@ export function formatCuratedCatalogText({
 }
 
 /**
+ * Build a card-agnostic random exploration spotlight from fresh (unexplored) L1 entries.
+ * Breaks LLM language-prior mode collapse on large worldbooks while keeping the full catalog available
+ * so the Director can pair spotlight seeds with any matching companion entries from the full worldbook.
+ */
+export function buildExplorationSpotlightText({
+    curatedEntries = [],
+    recentExploredKeys = [],
+    loreCooldowns = {},
+    currentEpisodeNumber = 1,
+} = {}) {
+    if (curatedEntries.length < 20) return '';
+    const settings = getSettings();
+    const cdWindow = settings.loreCooldownEpisodes || 2;
+    const recentSet = new Set(Array.isArray(recentExploredKeys) ? recentExploredKeys : []);
+
+    const perCatQuota = {
+        '地点与场域': 3,
+        '角色与势力': 4,
+        '规则与设定': 2,
+        '事件与玩法素材': 4,
+        '物品与道具': 2,
+    };
+
+    const byCat = new Map();
+    for (const item of curatedEntries) {
+        const cat = item.rec?.category || '规则与设定';
+        if (cat === '风格与写作指令') continue;
+        if (!byCat.has(cat)) byCat.set(cat, []);
+        byCat.get(cat).push(item);
+    }
+
+    const lines = [];
+    for (const [cat, quota] of Object.entries(perCatQuota)) {
+        const list = byCat.get(cat) || [];
+        if (!list.length) continue;
+        const fresh = list.filter(({ entry }) => {
+            if (recentSet.has(entry.key)) return false;
+            const cd = loreCooldowns[entry.key];
+            return !(cd && currentEpisodeNumber - cd.lastEpisode <= cdWindow);
+        });
+        const pool = fresh.length >= quota ? fresh : list;
+        const picked = shuffleArray(pool).slice(0, quota);
+        for (const { entry, rec } of picked) {
+            lines.push(`- [${entry.key}] (${cat}) ${rec?.title || entry.comment}：${rec?.summary || ''}`);
+        }
+    }
+    return lines.join('\n');
+}
+
+/**
  * Assemble:
  * - foundationEntries: always injected in static prefix
  * - curatedCatalogText: compact L1 catalog for the Director (~2.5k tokens for 160 entries)

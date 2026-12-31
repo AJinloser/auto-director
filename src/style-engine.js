@@ -90,7 +90,7 @@ export function buildDynamicBeatStylePrompt(selectedModuleIds = []) {
     const chosen = preset.modules.filter((m) => !m.alwaysAttach && ids.has(m.id) && m.content?.trim());
     if (!chosen.length) return '';
     const body = chosen
-        .map((m) => `### 【本拍指定文风模块：${m.name}】\n${m.content.trim()}`)
+        .map((m) => `### 【本节指定文风模块：${m.name}】\n${m.content.trim()}`)
         .join('\n\n');
-    return `<beat_writing_style_modules>\n本拍描写以以下指定文风模块为主导准则（与常驻底盘协同生效）：\n\n${body}\n</beat_writing_style_modules>`;
+    return `<section_writing_style_modules>\n本节描写以以下指定文风模块为主导准则（与常驻底盘协同生效）：\n\n${body}\n</section_writing_style_modules>`;
 }

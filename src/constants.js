@@ -1,3 +1,9 @@
+import {
+    DEFAULT_PLOT_AXES,
+    DEFAULT_RECIPE_ID,
+    DEFAULT_STORY_SCALE,
+} from './plot-framework.js';
+
 export const EXT_ID = 'auto_director';
 export const EXT_NAME = 'AutoDirector';
 export const DB_NAME = 'AutoDirectorDB_v1';
@@ -69,22 +75,28 @@ export const DEFAULT_SETTINGS = {
     takeoverWorldbook: true,
     extraManagedWorlds: [],
     foundationOverrides: {}, // { [entryKey]: 'auto' | 'pin' | 'exclude' }
-    maxSelectedLorePerEpisode: 5,
+    maxSelectedLorePerEpisode: 6,
     loreCooldownEpisodes: 2,
+    recentExploredLoreKeys: [], // Lightweight rolling memory of recently explored volume anchor keys for fresh new-story discovery
 
-    // Auto-Run & Director config
-    plotMode: 'epic_conflict', // 'epic_conflict' | 'slow_erosion' | 'instant_contrast' | 'world_showcase' | 'collector_odyssey' | 'asymmetric_taboo' | 'custom'
-    customPlotModePrompt: '',
+    // Story Scale + 6-Axis Narrative Framework
+    storyScale: DEFAULT_STORY_SCALE, // 'short_medium' | 'long_serial'
+    plotRecipe: DEFAULT_RECIPE_ID,
+    targetVolumeChapters: 5,
+    targetSectionsPerChapter: 4,
+    plotAxes: { ...DEFAULT_PLOT_AXES },
+    customPlotNote: '',
+
+    // Auto-Run & Context Control
     autoRunMode: 'pure_novel', // 'pure_novel' | 'auto_user' | 'co_create'
     targetEpisodes: 1,
-    targetBeatsPerEpisode: 5,
     maxAutoTurns: 12,
     workingWindowFloors: 5,
     autoHideOldFloors: true,
     metaSummaryThresholdEpisodes: 5,
     dynamicRole: 'user', // 'user' | 'system' for @D0 injection
     staticRole: 'system', // 'system' | 'user' for static prefix injection
-    dossierUpdateInterval: 1, // update dossier every N beats
+    dossierUpdateInterval: 1,
     minProseChars: 600,
     maxRetriesOnRefusal: 1,
 
@@ -95,18 +107,16 @@ export const DEFAULT_SETTINGS = {
     customStylePresets: [],
 
     // Cognitive-tier Model Routing
-    // 'st_pipeline' sends via ST /api/backends/chat-completions/generate (inherits ST preset + twintail external plugin!)
-    // 'direct_api' sends directly to configured OpenAI-compatible API endpoint
     models: {
         frontier: {
             mode: 'st_pipeline', // 'st_pipeline' | 'direct_api'
             apiUrl: 'https://openrouter.ai/api/v1',
             apiKey: '',
-            model: '', // empty = inherit active ST model when mode === 'st_pipeline'
+            model: '',
             temperature: 0.9,
             maxTokens: 8192,
             reusePresetSkeleton: true,
-            presetName: '', // empty = current active ST preset
+            presetName: '',
         },
         utility: {
             mode: 'direct_api', // 'st_pipeline' | 'direct_api'
@@ -118,7 +128,6 @@ export const DEFAULT_SETTINGS = {
             reusePresetSkeleton: false,
             presetName: '',
         },
-        // Slot overrides: 'frontier' | 'utility'
         slots: {
             director: 'frontier',
             storyboard: 'frontier',
@@ -135,12 +144,12 @@ export const DEFAULT_SETTINGS = {
         minPanelsPerFloor: 2,
         maxPanelsPerFloor: 4,
         directorPrompt: DEFAULT_STORYBOARD_DIRECTOR_PROMPT,
-        characterAppearanceBank: '', // optional fixed English appearance anchor tags per character
+        characterAppearanceBank: '',
         nai: {
             endpointUrl: 'https://image.novelai.net',
             apiKey: '',
             customHeadersJson: '',
-            model: 'nai-diffusion-5-full', // 'nai-diffusion-5-full' | 'nai-diffusion-5-curated' | 'nai-diffusion-5-full-medium'
+            model: 'nai-diffusion-5-full',
             artistPrefix: '',
             qualityTags: DEFAULT_NAI_QUALITY,
             negativePrompt: DEFAULT_NAI_NEGATIVE,
@@ -160,19 +169,20 @@ export const DEFAULT_SETTINGS = {
 
 export function createEmptyChatState() {
     return {
-        version: 1,
+        version: 2,
         initialWish: '',
         running: false,
         turnCount: 0,
+        volumeNumber: 0,
+        volumeOutline: null, // Structured 《卷/全篇大纲》
         episodeNumber: 0,
-        volumeBlueprint: null,
-        currentEpisode: null, // { number, title, premise, world_impact_goal, selected_lore_ids, beats: [], beatIndex, startFloor, completed }
+        currentEpisode: null, // Structured 《章细纲》 with sections[] and sectionIndex
         livingDossier: '',
         episodeSummaries: [], // [{ episodeNumber, title, startFloor, endFloor, summary, hidden }]
         volumeMetaSummaries: [], // [{ range, summary }]
         loreCooldowns: {}, // { [entryKey]: { lastEpisode, useCount } }
         snapshots: {}, // { [`${floorIndex}:${swipeId}`]: snapshotObj }
-        illustrations: {}, // { [floorIndex]: { proseHash, panels: [{ id, caption, insert_after, size, base_tag, base_nl, characters, imageKey, status, error }] } }
+        illustrations: {}, // { [floorIndex]: { proseHash, panels: [...] } }
         lastInjectionDiag: null,
     };
 }

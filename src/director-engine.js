@@ -4,9 +4,11 @@ import {
     getSettings,
     getSTContext,
     saveChatState,
+    saveSettings,
 } from './storage.js';
 import { callLLM, detectRefusalOrTruncation, parseJsonFromLLM } from './llm-client.js';
 import {
+    buildExplorationSpotlightText,
     buildStaticLorePrompt,
     ensureWorldbookIndex,
     formatCuratedCatalogText,
@@ -19,14 +21,15 @@ import {
 } from './style-engine.js';
 import {
     buildAutoUserActionFallback,
-    buildDirectorPlanPrompt,
+    buildChapterOutlinePrompt,
     buildDossierUpdatePrompt,
     buildEpisodeSummaryPrompt,
     buildMetaSummaryPrompt,
-    buildWriterBeatCard,
+    buildVolumeOutlinePrompt,
+    buildWriterSectionCard,
 } from './prompts.js';
 import { detectMacroPresence, locatePromptAnchors } from './preset-compat.js';
-import { resolvePlotModeConfig } from './plot-modes.js';
+import { composePlotFramework } from './plot-framework.js';
 
 let _cachedWorldbookView = null;
 let _autoRunStopRequested = false;
@@ -74,6 +77,48 @@ export function getCachedWorldbookView() {
     return _cachedWorldbookView;
 }
 
+function collectCharacterAndFoundationContext(wbView) {
+    const ctx = getSTContext();
+    const char = ctx.characters?.[ctx.characterId];
+    const charSummary = [
+        char?.name ? `角色卡名：${char.name}` : '',
+        char?.description ? `描述：${String(char.description).slice(0, 1200)}` : '',
+        char?.personality ? `性格：${String(char.personality).slice(0, 500)}` : '',
+        char?.scenario ? `初始情景：${String(char.scenario).slice(0, 600)}` : '',
+    ].filter(Boolean).join('\n');
+
+    const foundationSummary = (wbView.foundationEntries || [])
+        .map(({ entry, rec }) => `【${rec?.title || entry.comment}】${entry.content.slice(0, 900)}`)
+        .join('\n\n')
+        .slice(0, 3200);
+
+    return { charSummary, foundationSummary };
+}
+
+function resolveLoreIdList(rawIds, wbView, limit) {
+    const resolved = [];
+    const seen = new Set();
+    for (const rawId of rawIds || []) {
+        const s = String(rawId || '').trim();
+        if (!s) continue;
+        let matchedKey = null;
+        if (wbView.entryByKey.has(s)) {
+            matchedKey = s;
+        } else {
+            const match = wbView.entries.find(
+                (e) => String(e.uid) === s || e.key.endsWith(`::${s}`) || e.comment === s
+            );
+            if (match) matchedKey = match.key;
+        }
+        if (matchedKey && !seen.has(matchedKey)) {
+            seen.add(matchedKey);
+            resolved.push(matchedKey);
+            if (limit && resolved.length >= limit) break;
+        }
+    }
+    return resolved;
+}
+
 /**
  * Build the 3-tier memory chronicle (L3 Volume Meta-Summaries + L2 Episode Leaf Summaries).
  */
@@ -102,7 +147,7 @@ export function getRenderedPromptBlocks() {
     const settings = getSettings();
     const state = getChatState();
     const ep = state.currentEpisode;
-    const beat = ep?.beats?.[ep.beatIndex] || null;
+    const section = ep?.sections?.[ep.sectionIndex] || null;
 
     let loreBlock = '';
     if (_cachedWorldbookView) {
@@ -115,23 +160,24 @@ export function getRenderedPromptBlocks() {
 
     const memoryBlock = buildMemoryChroniclePrompt(state);
     const staticStyleBlock = buildStaticStylePrompt();
-    const dynamicStyleBlock = beat ? buildDynamicBeatStylePrompt(beat.style_modules || []) : '';
+    const dynamicStyleBlock = section ? buildDynamicBeatStylePrompt(section.style_modules || []) : '';
 
     let directorBlock = '';
-    if (ep && beat) {
-        const plotModeConfig = resolvePlotModeConfig(settings, ep.plot_mode_id || null);
-        directorBlock = buildWriterBeatCard({
-            episode: ep,
-            beat,
-            beatIndex: ep.beatIndex,
-            totalBeats: ep.beats.length,
+    if (ep && section) {
+        const fw = composePlotFramework(settings, ep.framework_overrides || {});
+        directorBlock = buildWriterSectionCard({
+            volumeTitle: state.volumeOutline?.volume_title || '',
+            chapter: ep,
+            section,
+            sectionIndex: ep.sectionIndex,
+            totalSections: ep.sections.length,
             livingDossier: state.livingDossier,
             autoRunMode: settings.autoRunMode,
             initialWish: state.initialWish,
-            plotModeConfig,
+            writerToneAndSanityBlock: fw.writerToneAndSanityBlock,
         });
     } else if (state.livingDossier) {
-        directorBlock = `### 【AutoDirector 幕后活世界档案】\n${state.livingDossier}`;
+        directorBlock = `### 【AutoDirector 实时活世界档案】\n${state.livingDossier}`;
     }
 
     return {
@@ -144,21 +190,18 @@ export function getRenderedPromptBlocks() {
         loreMarker: loreBlock ? '<world_foundation_lore>' : '',
         memoryMarker: memoryBlock ? '<story_memory_chronicle>' : '',
         styleMarker: staticStyleBlock ? '<writing_style_base' : '',
-        directorMarker: directorBlock ? '### 【AutoDirector 本拍导演指令】' : '',
+        directorMarker: directorBlock ? '### 【AutoDirector 本节正文任务卡】' : '',
     };
 }
 
 /**
  * Prefix-Cache-Friendly injection into CHAT_COMPLETION_PROMPT_READY.
- * Static region -> BEFORE handshake / chatHistory-0.
- * Dynamic region (@D0) -> AFTER chatHistory-last, strictly BEFORE preset tail (CoT / closing-lock / Prefill).
  */
 export async function handleChatCompletionPromptReady(eventData, promptManagerRef = null) {
     const settings = getSettings();
     if (!settings.enabled) return;
     if (!eventData || !Array.isArray(eventData.chat)) return;
 
-    // Ensure worldbook cache is populated before injection (never fire LLM indexing during dryRun previews)
     if (!_cachedWorldbookView && settings.takeoverWorldbook && !eventData.dryRun) {
         try {
             await refreshWorldbookView(false);
@@ -214,34 +257,161 @@ export async function handleChatCompletionPromptReady(eventData, promptManagerRe
 }
 
 /**
- * Plan a brand-new Episode (Volume Blueprint update + Cross-Dimensional Lore Curation + 5-8 Beat Script)
- * via Frontier Creative model (called ONCE per Episode).
+ * Level-1 Planner: Generate 《卷 / 全篇大纲》 via Frontier Creative model.
  */
-export async function planNextEpisode({ plotMode = null, userInterruptNote = '', onProgress = null } = {}) {
-    const ctx = getSTContext();
+export async function planVolumeOutline({ overrides = {}, userInterruptNote = '', onProgress = null } = {}) {
     const settings = getSettings();
     const state = getChatState();
-    const plotModeConfig = resolvePlotModeConfig(settings, plotMode);
+    const framework = composePlotFramework(settings, overrides);
 
     emitStatus({ phase: 'indexing', message: '正在检查/构建世界书 L1 语义索引...' });
     const wbView = await refreshWorldbookView(false, onProgress);
+    const { charSummary, foundationSummary } = collectCharacterAndFoundationContext(wbView);
 
+    const nextVolNum = (state.volumeNumber || 0) + 1;
+    const startChapterNum = (state.episodeNumber || 0) + 1;
+
+    const shuffledCatalogText = formatCuratedCatalogText({
+        curatedEntries: wbView.curatedEntries,
+        loreCooldowns: state.loreCooldowns || {},
+        currentEpisodeNumber: startChapterNum,
+        shuffle: true,
+    });
+
+    const hasUserDirection = Boolean(String(state.initialWish || '').trim() || String(userInterruptNote || '').trim());
+    const explorationSpotlightText = (!hasUserDirection && nextVolNum === 1)
+        ? buildExplorationSpotlightText({
+            curatedEntries: wbView.curatedEntries,
+            recentExploredKeys: settings.recentExploredLoreKeys || [],
+            loreCooldowns: state.loreCooldowns || {},
+            currentEpisodeNumber: startChapterNum,
+        })
+        : '';
+
+    const prompt = buildVolumeOutlinePrompt({
+        volumeNumber: nextVolNum,
+        startChapterNumber: startChapterNum,
+        framework,
+        initialWish: state.initialWish,
+        charSummary,
+        foundationSummary,
+        explorationSpotlightText,
+        l1CatalogText: shuffledCatalogText,
+        previousVolumeOutline: state.volumeOutline,
+        memoryChronicle: buildMemoryChroniclePrompt(state),
+        livingDossier: state.livingDossier,
+        userInterruptNote,
+    });
+
+    emitStatus({
+        phase: 'planning_volume',
+        message: `正在规划【${framework.displayLabel}】${framework.scale.id === 'short_medium' ? '全篇大纲' : `第 ${nextVolNum} 卷大纲`}...`,
+    });
+
+    const res = await callLLM('director', [
+        { role: 'system', content: prompt.system },
+        { role: 'user', content: prompt.user },
+    ]);
+
+    const parsed = parseJsonFromLLM(res.text);
+    if (!parsed || !Array.isArray(parsed.chapter_roadmap) || parsed.chapter_roadmap.length === 0) {
+        throw new Error(`[AutoDirector] 导演返回卷大纲缺少 chapter_roadmap: ${res.text.slice(0, 300)}`);
+    }
+
+    const focusIds = resolveLoreIdList(parsed.lore_anchor_plan?.focus_lore_ids || [], wbView, 12);
+
+    const outline = {
+        volume_number: nextVolNum,
+        scale_mode: parsed.scale_mode === 'short_medium' || parsed.scale_mode === 'long_serial'
+            ? parsed.scale_mode
+            : framework.scale.id,
+        framework_label: framework.displayLabel,
+        framework_overrides: {
+            storyScale: framework.scale.id,
+            targetVolumeChapters: framework.targetChapters,
+            plotAxes: { ...framework.axes },
+            customPlotNote: framework.customNote,
+        },
+        volume_title: String(parsed.volume_title || `第 ${nextVolNum} 卷`),
+        core_premise: String(parsed.core_premise || ''),
+        lore_anchor_plan: {
+            focus_lore_ids: focusIds,
+            world_extension_direction: String(parsed.lore_anchor_plan?.world_extension_direction || ''),
+        },
+        cast_arcs: Array.isArray(parsed.cast_arcs)
+            ? parsed.cast_arcs.map((c) => ({
+                name: String(c.name || ''),
+                role_in_arc: String(c.role_in_arc || ''),
+                start_to_end_arc: String(c.start_to_end_arc || ''),
+            }))
+            : [],
+        chapter_roadmap: parsed.chapter_roadmap.map((r, i) => ({
+            chapter_number: Number(r.chapter_number) || (startChapterNum + i),
+            stage: String(r.stage || ''),
+            progression_tier: String(r.progression_tier || ''),
+            mission: String(r.mission || ''),
+            carryover_leverage: String(r.carryover_leverage || ''),
+        })),
+        ending_and_hooks: String(parsed.ending_and_hooks || ''),
+    };
+
+    state.volumeNumber = nextVolNum;
+    state.volumeOutline = outline;
+    if (focusIds.length > 0) {
+        const prevRecent = Array.isArray(settings.recentExploredLoreKeys) ? settings.recentExploredLoreKeys : [];
+        const merged = [...focusIds, ...prevRecent.filter((k) => !focusIds.includes(k))];
+        settings.recentExploredLoreKeys = merged.slice(0, 36);
+        saveSettings();
+    }
+    await saveChatState(true);
+
+    emitStatus({
+        phase: 'planned',
+        message: `《${outline.volume_title}》大纲规划完成（${outline.chapter_roadmap.length} 章，锚定 ${focusIds.length} 条核心世界书）`,
+        volumeOutline: outline,
+    });
+    return outline;
+}
+
+function shouldRollNewVolume(state, nextChapterNumber) {
+    const vol = state.volumeOutline;
+    if (!vol || !Array.isArray(vol.chapter_roadmap) || vol.chapter_roadmap.length === 0) {
+        return true;
+    }
+    const maxPlannedChapter = Math.max(...vol.chapter_roadmap.map((r) => Number(r.chapter_number) || 0));
+    if (nextChapterNumber > maxPlannedChapter) {
+        return true;
+    }
+    return false;
+}
+
+/**
+ * Level-2 Planner: Generate 《章细纲》 (auto-ensuring an active 《卷/全篇大纲》 first).
+ */
+export async function planChapterOutline({
+    overrides = {},
+    userInterruptNote = '',
+    forceReplanVolume = false,
+    onProgress = null,
+} = {}) {
+    const ctx = getSTContext();
+    const settings = getSettings();
+    const state = getChatState();
+    const framework = composePlotFramework(settings, overrides);
     const nextEpNum = (state.episodeNumber || 0) + 1;
-    const char = ctx.characters?.[ctx.characterId];
-    const charSummary = [
-        char?.name ? `角色卡名：${char.name}` : '',
-        char?.description ? `描述：${String(char.description).slice(0, 1200)}` : '',
-        char?.personality ? `性格：${String(char.personality).slice(0, 500)}` : '',
-        char?.scenario ? `初始情景：${String(char.scenario).slice(0, 600)}` : '',
-    ].filter(Boolean).join('\n');
 
-    const foundationSummary = wbView.foundationEntries
-        .map(({ entry, rec }) => `【${rec?.title || entry.comment}】${entry.content.slice(0, 900)}`)
-        .join('\n\n')
-        .slice(0, 3200);
+    if (forceReplanVolume || shouldRollNewVolume(state, nextEpNum)) {
+        await planVolumeOutline({ overrides, userInterruptNote, onProgress });
+    }
+
+    emitStatus({ phase: 'indexing', message: '正在刷新世界书 L1 目录与冷却状态...' });
+    const wbView = await refreshWorldbookView(false, onProgress);
+    const { charSummary, foundationSummary } = collectCharacterAndFoundationContext(wbView);
 
     const visibleMsgs = (ctx.chat || []).filter((m) => m && !m.is_system && String(m.mes || '').trim());
-    const lastMsg = visibleMsgs[visibleMsgs.length - 1];
+    // When starting Chapter 1 on a fresh chat containing only the card's default greeting (1 message),
+    // do not force the Chapter Outline to lock onto the greeting's default scene if the Volume Outline chose another stage.
+    const lastMsg = (nextEpNum === 1 && visibleMsgs.length <= 1) ? null : visibleMsgs[visibleMsgs.length - 1];
     const recentProseExcerpt = lastMsg ? String(lastMsg.mes).slice(-1400) : '';
 
     const shuffledCatalogText = formatCuratedCatalogText({
@@ -251,15 +421,26 @@ export async function planNextEpisode({ plotMode = null, userInterruptNote = '',
         shuffle: true,
     });
 
-    const prompt = buildDirectorPlanPrompt({
-        episodeNumber: nextEpNum,
-        targetBeats: Number(settings.targetBeatsPerEpisode || 5),
-        plotModeConfig,
+    const vol = state.volumeOutline;
+    const roadmapEntry = (vol?.chapter_roadmap || []).find((r) => Number(r.chapter_number) === nextEpNum)
+        || (vol?.chapter_roadmap || [])[0]
+        || null;
+    const previousChapterHook = state.currentEpisode?.next_chapter_hook || '';
+    const maxSelectedLore = Number(settings.maxSelectedLorePerEpisode || 6);
+    const targetSections = Number(overrides.targetSectionsPerChapter || settings.targetSectionsPerChapter || 4);
+
+    const prompt = buildChapterOutlinePrompt({
+        chapterNumber: nextEpNum,
+        targetSections,
+        maxSelectedLore,
+        framework,
+        volumeOutline: vol,
+        roadmapEntry,
+        previousChapterHook,
         initialWish: state.initialWish,
         charSummary,
         foundationSummary,
         l1CatalogText: shuffledCatalogText,
-        volumeBlueprint: state.volumeBlueprint,
         memoryChronicle: buildMemoryChroniclePrompt(state),
         livingDossier: state.livingDossier,
         recentProseExcerpt,
@@ -267,35 +448,23 @@ export async function planNextEpisode({ plotMode = null, userInterruptNote = '',
         userInterruptNote,
     });
 
-    emitStatus({ phase: 'planning', message: `正在以【${plotModeConfig.name}】模式策划第 ${nextEpNum} 章剧本与世界书选调...` });
+    emitStatus({
+        phase: 'planning',
+        message: `正在撰写第 ${nextEpNum} 章《章细纲》与世界书精准选调（${framework.displayLabel}）...`,
+    });
+
     const res = await callLLM('director', [
         { role: 'system', content: prompt.system },
         { role: 'user', content: prompt.user },
     ]);
 
     const parsed = parseJsonFromLLM(res.text);
-    if (!parsed || !Array.isArray(parsed.beats) || parsed.beats.length === 0) {
-        throw new Error(`[AutoDirector] 导演返回剧本缺少 beats 数组: ${res.text.slice(0, 300)}`);
+    if (!parsed || !Array.isArray(parsed.sections) || parsed.sections.length === 0) {
+        throw new Error(`[AutoDirector] 导演返回章细纲缺少 sections 数组: ${res.text.slice(0, 300)}`);
     }
 
-    // Validate selected_lore_ids against actual managed keys (allow fuzzy match on uid/title if LLM shortened an id)
-    const maxLore = Number(settings.maxSelectedLorePerEpisode || 5);
-    const resolvedLoreIds = [];
-    for (const rawId of parsed.selected_lore_ids || []) {
-        const s = String(rawId || '').trim();
-        if (!s) continue;
-        if (wbView.entryByKey.has(s)) {
-            resolvedLoreIds.push(s);
-        } else {
-            const match = wbView.entries.find(
-                (e) => String(e.uid) === s || e.key.endsWith(`::${s}`) || e.comment === s
-            );
-            if (match) resolvedLoreIds.push(match.key);
-        }
-        if (resolvedLoreIds.length >= maxLore) break;
-    }
+    const resolvedLoreIds = resolveLoreIdList(parsed.selected_lore_ids || [], wbView, maxSelectedLore);
 
-    // Update lore cooldown table
     for (const key of resolvedLoreIds) {
         const prev = state.loreCooldowns[key] || { lastEpisode: 0, useCount: 0 };
         state.loreCooldowns[key] = {
@@ -304,34 +473,35 @@ export async function planNextEpisode({ plotMode = null, userInterruptNote = '',
         };
     }
 
-    if (parsed.volume_blueprint) {
-        state.volumeBlueprint = parsed.volume_blueprint;
-    }
     state.episodeNumber = nextEpNum;
     state.currentEpisode = {
         number: nextEpNum,
-        plot_mode_id: plotModeConfig.id,
-        plot_mode_name: plotModeConfig.name,
-        episode_title: String(parsed.episode_title || `第 ${nextEpNum} 章`),
-        episode_premise: String(parsed.episode_premise || ''),
-        world_impact_goal: String(parsed.world_impact_goal || ''),
+        volumeNumber: state.volumeNumber || 1,
+        framework_label: framework.displayLabel,
+        framework_overrides: {
+            storyScale: framework.scale.id,
+            targetVolumeChapters: framework.targetChapters,
+            plotAxes: { ...framework.axes },
+            customPlotNote: framework.customNote,
+        },
+        chapter_title: String(parsed.chapter_title || `第 ${nextEpNum} 章`),
+        chapter_summary: String(parsed.chapter_summary || ''),
         selected_lore_ids: resolvedLoreIds,
-        lore_combination_notes: String(parsed.lore_combination_notes || ''),
-        gameplay_expansion_notes: String(parsed.gameplay_expansion_notes || ''),
-        beats: parsed.beats.map((b, i) => ({
-            beat_number: b.beat_number || i + 1,
-            beat_title: String(b.beat_title || `第 ${i + 1} 拍`),
-            pov: String(b.pov || ''),
-            stage_intensity: String(b.stage_intensity || ''),
-            scene_setting: String(b.scene_setting || ''),
-            scene_goal: String(b.scene_goal || ''),
-            obstacle_and_twist: String(b.obstacle_and_twist || ''),
-            required_continuity: String(b.required_continuity || ''),
-            stop_line: String(b.stop_line || ''),
-            style_modules: Array.isArray(b.style_modules) ? b.style_modules : [],
-            auto_user_action: String(b.auto_user_action || ''),
+        lore_fusion_and_innovation: String(parsed.lore_fusion_and_innovation || ''),
+        tension_and_contrast_design: String(parsed.tension_and_contrast_design || ''),
+        dossier_impact_goal: String(parsed.dossier_impact_goal || ''),
+        next_chapter_hook: String(parsed.next_chapter_hook || ''),
+        sections: parsed.sections.map((s, i) => ({
+            section_number: Number(s.section_number) || (i + 1),
+            section_title: String(s.section_title || `第 ${i + 1} 节`),
+            pov: String(s.pov || ''),
+            location_and_cast: String(s.location_and_cast || ''),
+            plot_content: String(s.plot_content || ''),
+            continuity_notes: String(s.continuity_notes || ''),
+            style_modules: Array.isArray(s.style_modules) ? s.style_modules : [],
+            auto_user_action: String(s.auto_user_action || ''),
         })),
-        beatIndex: 0,
+        sectionIndex: 0,
         startFloor: (ctx.chat || []).length,
         completed: false,
     };
@@ -339,22 +509,25 @@ export async function planNextEpisode({ plotMode = null, userInterruptNote = '',
     await saveChatState(true);
     emitStatus({
         phase: 'planned',
-        message: `第 ${nextEpNum} 章《${state.currentEpisode.episode_title}》策划完成（${state.currentEpisode.beats.length} 拍，选调 ${resolvedLoreIds.length} 条世界书）`,
+        message: `第 ${nextEpNum} 章《${state.currentEpisode.chapter_title}》细纲完成（${state.currentEpisode.sections.length} 节，选调 ${resolvedLoreIds.length} 条世界书）`,
         episode: state.currentEpisode,
     });
     return state.currentEpisode;
 }
 
+// Backward-compatible alias
+export const planNextEpisode = planChapterOutline;
+
 /**
- * Re-plan remaining beats of the current Episode when the user interrupts or alters the situation mid-episode.
+ * Re-plan current chapter from a mid-chapter user interrupt.
  */
-export async function replanFromInterrupt(userText) {
+export async function replanFromInterrupt(userText, { replanVolume = false } = {}) {
     const state = getChatState();
     const ep = state.currentEpisode;
     const note = ep
-        ? `当前正进行到《${ep.episode_title}》第 ${ep.beatIndex + 1}/${ep.beats.length} 拍。用户刚刚介入/改写了局势：「${userText}」。请顺势承接新局势重新策划后续节拍。`
-        : `用户刚刚输入新方向：「${userText}」。请以此为主轴策划本章。`;
-    return planNextEpisode({ userInterruptNote: note });
+        ? `当前正进行到《${ep.chapter_title}》第 ${ep.sectionIndex + 1}/${ep.sections.length} 节。用户刚刚介入/改写了局势：「${userText}」。请顺势承接新局势重新策划后续章节。`
+        : `用户刚刚输入新方向：「${userText}」。请以此为主轴规划剧情。`;
+    return planChapterOutline({ userInterruptNote: note, forceReplanVolume: replanVolume });
 }
 
 /**
@@ -370,9 +543,9 @@ export async function updateLivingDossierFromFloor(floorIndex) {
     const prompt = buildDossierUpdatePrompt({
         previousDossier: state.livingDossier,
         latestProse: String(msg.mes).trim(),
-        episodeTitle: ep?.episode_title || '',
-        beatNumber: (ep?.beatIndex ?? 0) + 1,
-        totalBeats: ep?.beats?.length || 1,
+        chapterTitle: ep?.chapter_title || '',
+        sectionNumber: (ep?.sectionIndex ?? 0) + 1,
+        totalSections: ep?.sections?.length || 1,
     });
 
     emitStatus({ phase: 'settling', message: `正在更新第 ${floorIndex} 楼活世界档案...` });
@@ -395,10 +568,7 @@ export async function updateLivingDossierFromFloor(floorIndex) {
 }
 
 /**
- * 3-Tier Memory Folding (柏宝书-style):
- * 1. Generate L2 Episode Leaf Summary for the completed Episode.
- * 2. Mark old floors outside Working Window K as is_system=true (hidden from LLM, readable in UI).
- * 3. If L2 Episode Summaries exceed threshold, compress earliest ones into an L3 Volume Meta-Summary.
+ * 3-Tier Memory Folding: L2 Episode Leaf Summary + Non-destructive floor hiding + L3 Volume Meta-Summary.
  */
 export async function finalizeEpisodeAndFoldMemory() {
     const ctx = getSTContext();
@@ -419,10 +589,10 @@ export async function finalizeEpisodeAndFoldMemory() {
 
     if (floorTexts.length === 0) return null;
 
-    emitStatus({ phase: 'summarizing', message: `正在提炼《${ep.episode_title}》章节叶摘要...` });
+    emitStatus({ phase: 'summarizing', message: `正在提炼《${ep.chapter_title}》章节叶摘要...` });
     const prompt = buildEpisodeSummaryPrompt({
-        episodeTitle: ep.episode_title,
-        episodePremise: ep.episode_premise,
+        chapterTitle: ep.chapter_title,
+        chapterSummary: ep.chapter_summary,
         floorTexts,
         livingDossier: state.livingDossier,
     });
@@ -434,7 +604,7 @@ export async function finalizeEpisodeAndFoldMemory() {
 
     const leaf = {
         episodeNumber: ep.number,
-        title: ep.episode_title,
+        title: ep.chapter_title,
         startFloor,
         endFloor,
         summary: res.text.trim(),
@@ -443,7 +613,6 @@ export async function finalizeEpisodeAndFoldMemory() {
     state.episodeSummaries.push(leaf);
     ep.completed = true;
 
-    // Auto-hide old floors outside Working Window K (non-destructive is_system=true)
     if (settings.autoHideOldFloors && Array.isArray(ctx.chat)) {
         const keepK = Math.max(2, Number(settings.workingWindowFloors || 5));
         const hideBeforeIdx = Math.max(0, ctx.chat.length - keepK);
@@ -463,7 +632,6 @@ export async function finalizeEpisodeAndFoldMemory() {
         }
     }
 
-    // L3 Volume Meta-Summary compression (summary of summaries)
     const threshold = Math.max(3, Number(settings.metaSummaryThresholdEpisodes || 5));
     if (state.episodeSummaries.length >= threshold) {
         emitStatus({ phase: 'meta_summarizing', message: '章节叶摘要已达阈值，正在二次压缩为卷级元总结...' });
@@ -483,13 +651,10 @@ export async function finalizeEpisodeAndFoldMemory() {
     }
 
     await saveChatState(true);
-    emitStatus({ phase: 'episode_done', message: `《${ep.episode_title}》归档与记忆折叠完成`, summary: leaf });
+    emitStatus({ phase: 'episode_done', message: `《${ep.chapter_title}》归档与记忆折叠完成`, summary: leaf });
     return leaf;
 }
 
-/**
- * Unhide all floors previously folded by AutoDirector.
- */
 export async function unhideAllFoldedFloors() {
     const ctx = getSTContext();
     let count = 0;
@@ -506,10 +671,6 @@ export async function unhideAllFoldedFloors() {
     return count;
 }
 
-/**
- * Trigger a single SillyTavern prose generation turn natively via #send_but (keeping ST's pure native call stack
- * so external jailbreak plugins like 双马尾插件 treat every beat as a genuine main-story turn) and wait for completion.
- */
 async function triggerSingleWriterFloor(autoUserText = null) {
     const ctx = getSTContext();
     const prevLen = (ctx.chat || []).length;
@@ -522,7 +683,6 @@ async function triggerSingleWriterFloor(autoUserText = null) {
         textarea.value = autoUserText;
         textarea.dispatchEvent(new Event('input', { bubbles: true }));
     } else if (textarea && sendBtn) {
-        // Pure Novel Stream mode: empty textarea -> ST's sendTextareaMessage triggers Generate('normal') without adding any User bubble
         textarea.value = '';
         textarea.dispatchEvent(new Event('input', { bubbles: true }));
     } else if (autoUserText) {
@@ -562,20 +722,15 @@ async function triggerSingleWriterFloor(autoUserText = null) {
             if (err) reject(err);
             else resolve();
         };
-        const onStarted = () => {
-            hasStarted = true;
-        };
+        const onStarted = () => { hasStarted = true; };
         const onMsgReceived = (mesId) => {
-            if (Number(mesId) >= beforeAssistantLen) {
-                receivedNewFloor = true;
-            }
+            if (Number(mesId) >= beforeAssistantLen) receivedNewFloor = true;
         };
         const onEnded = () => {
-            if (!hasStarted) return; // Ignore stale GENERATION_ENDED from prior turns
+            if (!hasStarted) return;
             if (receivedNewFloor) {
                 finish(null);
             } else {
-                // Allow ST's streamingProcessor/saveReply microtasks to commit chat.push before concluding
                 if (endTimer) clearTimeout(endTimer);
                 endTimer = setTimeout(() => finish(null), 1500);
             }
@@ -594,14 +749,12 @@ async function triggerSingleWriterFloor(autoUserText = null) {
     });
 
     if (sendBtn) {
-        // Dispatch native click in a fresh macrotask so AutoDirector is NOT on fetch()'s stack trace
         setTimeout(() => sendBtn.click(), 0);
     } else {
         await ctx.generate('normal', { automatic_trigger: true });
     }
 
     await donePromise;
-    // Allow ST's post-generation saveReply / DOM flush microtasks to settle
     for (let i = 0; i < 10; i++) {
         if ((getSTContext().chat || []).length > beforeAssistantLen) break;
         await new Promise((r) => setTimeout(r, 200));
@@ -617,31 +770,29 @@ async function triggerSingleWriterFloor(autoUserText = null) {
         throw new Error(`主模型未能追加新楼层 (chat.length 未增长: ${prevLen} -> ${newLen})`);
     }
     const floorIndex = newLen - 1;
-    const newMsg = latestCtx.chat[floorIndex];
-    return { floorIndex, message: newMsg };
+    return { floorIndex, message: latestCtx.chat[floorIndex] };
 }
 
 /**
- * Execute one Beat end-to-end:
- * Ensure Episode planned -> Write Beat prose -> Check refusal/truncation -> Update Living Dossier -> Capture Snapshot -> Optional Storyboard -> Advance Beat / Fold Episode.
+ * Execute one Section end-to-end.
  */
-export async function runSingleBeat({ onProgress = null, onStoryboardHook = null } = {}) {
+export async function runSingleSection({ onProgress = null, onStoryboardHook = null } = {}) {
     const settings = getSettings();
     const state = getChatState();
 
-    if (!state.currentEpisode || state.currentEpisode.completed || state.currentEpisode.beatIndex >= state.currentEpisode.beats.length) {
-        await planNextEpisode({ onProgress });
+    if (!state.currentEpisode || state.currentEpisode.completed || state.currentEpisode.sectionIndex >= state.currentEpisode.sections.length) {
+        await planChapterOutline({ onProgress });
     }
 
     const ep = state.currentEpisode;
-    const beatIdx = ep.beatIndex;
-    const beat = ep.beats[beatIdx];
-    const autoUserText = settings.autoRunMode === 'auto_user' ? buildAutoUserActionFallback(beat) : null;
+    const secIdx = ep.sectionIndex;
+    const section = ep.sections[secIdx];
+    const autoUserText = settings.autoRunMode === 'auto_user' ? buildAutoUserActionFallback(section) : null;
 
     emitStatus({
         phase: 'writing',
-        message: `正在执笔《${ep.episode_title}》第 ${beatIdx + 1}/${ep.beats.length} 拍：${beat.beat_title}...`,
-        beat,
+        message: `正在执笔《${ep.chapter_title}》第 ${secIdx + 1}/${ep.sections.length} 节：${section.section_title}...`,
+        section,
     });
 
     let floorIndex = -1;
@@ -677,14 +828,12 @@ export async function runSingleBeat({ onProgress = null, onStoryboardHook = null
 
     state.turnCount = (state.turnCount || 0) + 1;
 
-    // Update Living Text Dossier every N beats (always update on the final beat of an episode)
     const interval = Math.max(1, Number(settings.dossierUpdateInterval || 1));
-    const isLastBeat = beatIdx >= ep.beats.length - 1;
-    if (isLastBeat || state.turnCount % interval === 0) {
+    const isLastSection = secIdx >= ep.sections.length - 1;
+    if (isLastSection || state.turnCount % interval === 0) {
         await updateLivingDossierFromFloor(floorIndex);
     }
 
-    // Optional Storyboard + NovelAI v5 trigger
     if (settings.storyboard?.enabled && settings.storyboard?.autoTriggerAfterBeat && typeof onStoryboardHook === 'function') {
         try {
             emitStatus({ phase: 'illustrating', message: `正在为第 ${floorIndex} 楼生成多分镜与 NovelAI v5 配图...` });
@@ -695,10 +844,9 @@ export async function runSingleBeat({ onProgress = null, onStoryboardHook = null
         }
     }
 
-    // Advance beat pointer
-    ep.beatIndex = beatIdx + 1;
+    ep.sectionIndex = secIdx + 1;
     let episodeSummary = null;
-    if (ep.beatIndex >= ep.beats.length) {
+    if (ep.sectionIndex >= ep.sections.length) {
         episodeSummary = await finalizeEpisodeAndFoldMemory();
     }
 
@@ -708,17 +856,20 @@ export async function runSingleBeat({ onProgress = null, onStoryboardHook = null
     return {
         floorIndex,
         proseLength: String(message?.mes || '').length,
-        beatNumber: beatIdx + 1,
-        totalBeats: ep.beats.length,
+        sectionNumber: secIdx + 1,
+        totalSections: ep.sections.length,
         episodeCompleted: ep.completed,
         episodeSummary,
     };
 }
 
+// Backward-compatible alias
+export const runSingleBeat = runSingleSection;
+
 /**
- * Full Auto-Run State Machine: runs Beats & Episodes autonomously until target reached or user pauses.
+ * Full Auto-Run State Machine.
  */
-export async function startAutoRunLoop({ maxBeats = null, targetEpisodes = null, onProgress = null, onStoryboardHook = null } = {}) {
+export async function startAutoRunLoop({ maxSections = null, maxBeats = null, targetEpisodes = null, onProgress = null, onStoryboardHook = null } = {}) {
     const settings = getSettings();
     const state = getChatState();
     if (state.running) {
@@ -728,20 +879,20 @@ export async function startAutoRunLoop({ maxBeats = null, targetEpisodes = null,
     _autoRunStopRequested = false;
     state.running = true;
     const epTarget = targetEpisodes ?? Number(settings.targetEpisodes || 1);
-    const beatCap = maxBeats ?? Number(settings.maxAutoTurns || 12);
+    const secCap = maxSections ?? maxBeats ?? Number(settings.maxAutoTurns || 12);
     let episodesCompletedNow = 0;
-    let beatsRunNow = 0;
+    let sectionsRunNow = 0;
     const results = [];
 
-    emitStatus({ phase: 'running', message: `启动全自动连载（目标 ${epTarget} 章，上限 ${beatCap} 拍）` });
+    emitStatus({ phase: 'running', message: `启动全自动连载（目标 ${epTarget} 章，上限 ${secCap} 节）` });
 
     try {
-        while (!_autoRunStopRequested && beatsRunNow < beatCap && episodesCompletedNow < epTarget) {
-            const beatRes = await runSingleBeat({ onProgress, onStoryboardHook });
-            results.push(beatRes);
-            beatsRunNow++;
+        while (!_autoRunStopRequested && sectionsRunNow < secCap && episodesCompletedNow < epTarget) {
+            const secRes = await runSingleSection({ onProgress, onStoryboardHook });
+            results.push(secRes);
+            sectionsRunNow++;
 
-            if (beatRes.episodeCompleted) {
+            if (secRes.episodeCompleted) {
                 episodesCompletedNow++;
                 if (settings.autoRunMode === 'co_create' && episodesCompletedNow < epTarget) {
                     emitStatus({ phase: 'paused_cocreate', message: '本章完结，半自动共创模式已暂停，等待你的下一章指示。' });
@@ -755,10 +906,10 @@ export async function startAutoRunLoop({ maxBeats = null, targetEpisodes = null,
         emitStatus({
             phase: 'idle',
             message: _autoRunStopRequested
-                ? `已暂停连载（本次共完成 ${beatsRunNow} 拍 / ${episodesCompletedNow} 章）`
-                : `连载任务完成（本次共完成 ${beatsRunNow} 拍 / ${episodesCompletedNow} 章）`,
+                ? `已暂停连载（本次共完成 ${sectionsRunNow} 节 / ${episodesCompletedNow} 章）`
+                : `连载任务完成（本次共完成 ${sectionsRunNow} 节 / ${episodesCompletedNow} 章）`,
         });
     }
 
-    return { beatsRunNow, episodesCompletedNow, results };
+    return { sectionsRunNow, episodesCompletedNow, results };
 }

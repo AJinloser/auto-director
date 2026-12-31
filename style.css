@@ -161,6 +161,78 @@
     align-items: center;
 }
 
+.ad-row-between {
+    justify-content: space-between;
+}
+
+.ad-scale-pills {
+    display: flex;
+    gap: 6px;
+}
+
+.ad-scale-pill {
+    padding: 5px 10px;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    background: rgba(255, 255, 255, 0.06);
+    color: #cfd6e8;
+    font-size: 12px;
+    cursor: pointer;
+}
+
+.ad-scale-pill.active {
+    background: #4768e5;
+    border-color: #6b88f7;
+    color: #fff;
+    font-weight: 600;
+}
+
+.ad-axis-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+}
+
+.ad-axis-item {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 6px 8px;
+    border-radius: 6px;
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.ad-axis-item .ad-select {
+    width: 100%;
+    box-sizing: border-box;
+}
+
+.ad-axis-brief {
+    font-size: 11px;
+    line-height: 1.35;
+    color: #93a0ba;
+}
+
+.ad-details-sum {
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    color: #9bb4ff;
+    font-size: 13px;
+}
+
+.ad-subblock {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 6px 8px;
+    border-radius: 6px;
+    background: rgba(0, 0, 0, 0.22);
+}
+
 .ad-switch-inline {
     display: inline-flex;
     align-items: center;
