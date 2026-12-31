@@ -1,5 +1,6 @@
-import { getSettings, getSTContext } from './storage.js';
+import { getChatState, getSettings, getSTContext } from './storage.js';
 import { extractPresetSkeleton } from './preset-compat.js';
+import { parseCustomHeaders } from './text-utils.js';
 
 const REFUSAL_PATTERNS = [
     /^(?:I(?:'m| am)\s+sorry|Sorry),?\s+(?:but\s+)?I\s+(?:can(?:'t|not)|am\s+unable\s+to)/i,
@@ -153,6 +154,17 @@ async function fetchWithTransientRetry(url, init, maxRetries = 2) {
     return lastResp;
 }
 
+function recordCallDiagnostic(entry) {
+    try {
+        const state = getChatState();
+        if (!Array.isArray(state.callDiagnostics)) state.callDiagnostics = [];
+        state.callDiagnostics.unshift({ ts: Date.now(), ...entry });
+        if (state.callDiagnostics.length > 10) state.callDiagnostics.length = 10;
+    } catch {
+        // Ignore when chat metadata is not ready yet
+    }
+}
+
 /**
  * Unified LLM call routed by cognitive slot ('director' | 'storyboard' | 'indexer' | 'settler' | 'summarizer').
  * Fast-fail on non-transient HTTP or refusal errors so bugs/jailbreak drops are immediately visible and actionable.
@@ -163,10 +175,10 @@ export async function callLLM(slotName, messages, { signal = null, temperature =
     const finalMessages = wrapWithPresetSkeleton(messages, profile);
     const temp = temperature ?? Number(profile.temperature ?? 0.7);
     const maxTok = maxTokens ?? Number(profile.maxTokens ?? 4096);
+    const startedAt = Date.now();
+    const customHeaders = parseCustomHeaders(profile.customHeaders);
 
     if (profile.mode === 'st_pipeline') {
-        // Send through SillyTavern's native chat-completions backend so active ST API keys,
-        // reverse proxy settings, and external jailbreak plugins (e.g. 双马尾插件 externalPluginEnabled) apply seamlessly!
         const oai = ctx.chatCompletionSettings || {};
         const source = oai.chat_completion_source || 'custom';
         let activeModel = String(profile.model || '').trim();
@@ -178,6 +190,19 @@ export async function callLLM(slotName, messages, { signal = null, temperature =
             else if (source === 'makersuite') activeModel = oai.google_model;
             else if (source === 'deepseek') activeModel = oai.deepseek_model;
             else activeModel = oai.custom_model || oai.openai_model || '';
+        }
+
+        let mergedCustomHeaders = oai.custom_include_headers || '';
+        if (Object.keys(customHeaders).length > 0) {
+            let baseObj = {};
+            try {
+                if (mergedCustomHeaders && String(mergedCustomHeaders).trim().startsWith('{')) {
+                    baseObj = JSON.parse(mergedCustomHeaders);
+                }
+            } catch {
+                baseObj = {};
+            }
+            mergedCustomHeaders = JSON.stringify({ ...baseObj, ...customHeaders });
         }
 
         const payload = {
@@ -192,43 +217,62 @@ export async function callLLM(slotName, messages, { signal = null, temperature =
             proxy_password: oai.proxy_password || '',
             custom_include_body: oai.custom_include_body || '',
             custom_exclude_body: oai.custom_exclude_body || '',
-            custom_include_headers: oai.custom_include_headers || '',
+            custom_include_headers: mergedCustomHeaders,
             type: 'quiet',
         };
 
-        // Emit CHAT_COMPLETION_SETTINGS_READY so compatible ST plugins can inspect/wrap background requests
         if (ctx.eventSource && ctx.eventTypes?.CHAT_COMPLETION_SETTINGS_READY) {
             await ctx.eventSource.emit(ctx.eventTypes.CHAT_COMPLETION_SETTINGS_READY, payload);
         }
 
-        const resp = await fetchWithTransientRetry('/api/backends/chat-completions/generate', {
-            method: 'POST',
-            headers: ctx.getRequestHeaders(),
-            body: JSON.stringify(payload),
-            signal: signal || undefined,
-        });
+        try {
+            const resp = await fetchWithTransientRetry('/api/backends/chat-completions/generate', {
+                method: 'POST',
+                headers: ctx.getRequestHeaders(),
+                body: JSON.stringify(payload),
+                signal: signal || undefined,
+            });
 
-        if (!resp.ok) {
-            const errTxt = await resp.text().catch(() => '');
-            throw new Error(`[AutoDirector:${slotName}] ST管线请求失败 HTTP ${resp.status}: ${errTxt.slice(0, 300)}`);
-        }
+            if (!resp.ok) {
+                const errTxt = await resp.text().catch(() => '');
+                throw new Error(`[AutoDirector:${slotName}] ST管线请求失败 HTTP ${resp.status}: ${errTxt.slice(0, 300)}`);
+            }
 
-        const data = await resp.json();
-        const text = extractTextFromCompletionJson(data).trim();
-        if (!text) {
-            const fr = data?.choices?.[0]?.finish_reason || data?.error?.message || JSON.stringify(data).slice(0, 260);
-            const err = new Error(`[AutoDirector:${slotName}] ST管线返回空内容 (finish_reason/detail: ${fr})`);
-            err.isEmpty = true;
+            const data = await resp.json();
+            const text = extractTextFromCompletionJson(data).trim();
+            if (!text) {
+                const fr = data?.choices?.[0]?.finish_reason || data?.error?.message || JSON.stringify(data).slice(0, 260);
+                const err = new Error(`[AutoDirector:${slotName}] ST管线返回空内容 (finish_reason/detail: ${fr})`);
+                err.isEmpty = true;
+                throw err;
+            }
+            const check = detectRefusalOrTruncation(text);
+            if (check.refused) {
+                const err = new Error(`[AutoDirector:${slotName}] 模型触发拒答: ${check.reason}`);
+                err.isRefusal = true;
+                err.rawText = text;
+                throw err;
+            }
+            recordCallDiagnostic({
+                slot: slotName,
+                mode: 'st_pipeline',
+                model: activeModel,
+                ok: true,
+                ms: Date.now() - startedAt,
+                outChars: text.length,
+            });
+            return { text, usage: data.usage || null, tierName, mode: 'st_pipeline', model: activeModel };
+        } catch (err) {
+            recordCallDiagnostic({
+                slot: slotName,
+                mode: 'st_pipeline',
+                model: activeModel,
+                ok: false,
+                ms: Date.now() - startedAt,
+                error: String(err?.message || err).slice(0, 220),
+            });
             throw err;
         }
-        const check = detectRefusalOrTruncation(text);
-        if (check.refused) {
-            const err = new Error(`[AutoDirector:${slotName}] 模型触发拒答: ${check.reason}`);
-            err.isRefusal = true;
-            err.rawText = text;
-            throw err;
-        }
-        return { text, usage: data.usage || null, tierName, mode: 'st_pipeline', model: activeModel };
     }
 
     // Direct OpenAI-compatible API call (OpenRouter / DeepSeek / custom)
@@ -240,41 +284,62 @@ export async function callLLM(slotName, messages, { signal = null, temperature =
     }
 
     const endpoint = baseUrl.endsWith('/chat/completions') ? baseUrl : `${baseUrl}/chat/completions`;
-    const resp = await fetchWithTransientRetry(endpoint, {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify({
+    try {
+        const resp = await fetchWithTransientRetry(endpoint, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${apiKey}`,
+                ...customHeaders,
+            },
+            body: JSON.stringify({
+                model,
+                messages: finalMessages,
+                temperature: temp,
+                max_tokens: maxTok,
+                stream: false,
+            }),
+            signal: signal || undefined,
+        });
+
+        if (!resp.ok) {
+            const errTxt = await resp.text().catch(() => '');
+            throw new Error(`[AutoDirector:${slotName}] API请求失败 HTTP ${resp.status}: ${errTxt.slice(0, 300)}`);
+        }
+
+        const data = await resp.json();
+        const text = extractTextFromCompletionJson(data).trim();
+        if (!text) {
+            const fr = data?.choices?.[0]?.finish_reason || data?.error?.message || JSON.stringify(data).slice(0, 260);
+            const err = new Error(`[AutoDirector:${slotName}] API返回空内容 (finish_reason/detail: ${fr})`);
+            err.isEmpty = true;
+            throw err;
+        }
+        const check = detectRefusalOrTruncation(text);
+        if (check.refused) {
+            const err = new Error(`[AutoDirector:${slotName}] 模型触发拒答: ${check.reason}`);
+            err.isRefusal = true;
+            err.rawText = text;
+            throw err;
+        }
+        recordCallDiagnostic({
+            slot: slotName,
+            mode: 'direct_api',
             model,
-            messages: finalMessages,
-            temperature: temp,
-            max_tokens: maxTok,
-            stream: false,
-        }),
-        signal: signal || undefined,
-    });
-
-    if (!resp.ok) {
-        const errTxt = await resp.text().catch(() => '');
-        throw new Error(`[AutoDirector:${slotName}] API请求失败 HTTP ${resp.status}: ${errTxt.slice(0, 300)}`);
-    }
-
-    const data = await resp.json();
-    const text = extractTextFromCompletionJson(data).trim();
-    if (!text) {
-        const fr = data?.choices?.[0]?.finish_reason || data?.error?.message || JSON.stringify(data).slice(0, 260);
-        const err = new Error(`[AutoDirector:${slotName}] API返回空内容 (finish_reason/detail: ${fr})`);
-        err.isEmpty = true;
+            ok: true,
+            ms: Date.now() - startedAt,
+            outChars: text.length,
+        });
+        return { text, usage: data.usage || null, tierName, mode: 'direct_api', model };
+    } catch (err) {
+        recordCallDiagnostic({
+            slot: slotName,
+            mode: 'direct_api',
+            model,
+            ok: false,
+            ms: Date.now() - startedAt,
+            error: String(err?.message || err).slice(0, 220),
+        });
         throw err;
     }
-    const check = detectRefusalOrTruncation(text);
-    if (check.refused) {
-        const err = new Error(`[AutoDirector:${slotName}] 模型触发拒答: ${check.reason}`);
-        err.isRefusal = true;
-        err.rawText = text;
-        throw err;
-    }
-    return { text, usage: data.usage || null, tierName, mode: 'direct_api', model };
 }

@@ -13,7 +13,10 @@ import {
     finalizeEpisodeAndFoldMemory,
     getRenderedPromptBlocks,
     handleChatCompletionPromptReady,
+    handleManualChatFloorSettled,
+    handleUserManualInterrupt,
     invalidateWorldbookCache,
+    isInternalSectionRunning,
     planChapterOutline,
     planNextEpisode,
     planVolumeOutline,
@@ -26,6 +29,7 @@ import {
     unhideAllFoldedFloors,
     updateLivingDossierFromFloor,
 } from './src/director-engine.js';
+import { extractCleanProse, stripEjsTemplates } from './src/text-utils.js';
 import {
     buildNovelAIv5Payload,
     generateNovelAIv5Image,
@@ -138,13 +142,61 @@ async function bootstrap() {
         });
     }
 
+    let _realGenActive = false;
+    let _lastReceivedFloor = -1;
+
+    if (eventTypes.GENERATION_STARTED) {
+        eventSource.on(eventTypes.GENERATION_STARTED, (type, _opts, dryRun) => {
+            if (dryRun || ['quiet', 'impersonate', 'background'].includes(String(type || '').toLowerCase())) {
+                return;
+            }
+            _realGenActive = true;
+            _lastReceivedFloor = -1;
+        });
+    }
+
+    if (eventTypes.MESSAGE_RECEIVED) {
+        eventSource.on(eventTypes.MESSAGE_RECEIVED, (floorIndex) => {
+            if (_realGenActive && Number.isFinite(Number(floorIndex))) {
+                _lastReceivedFloor = Number(floorIndex);
+            }
+        });
+    }
+
+    if (eventTypes.GENERATION_ENDED) {
+        eventSource.on(eventTypes.GENERATION_ENDED, async () => {
+            if (!_realGenActive) return;
+            _realGenActive = false;
+            if (isInternalSectionRunning()) return;
+            const targetFloor = _lastReceivedFloor >= 0
+                ? _lastReceivedFloor
+                : Math.max(0, (ctx.chat?.length || 1) - 1);
+            if (targetFloor <= 0) return;
+            try {
+                await handleManualChatFloorSettled(targetFloor, {
+                    onStoryboardHook: (f) => illustrateFloor(f),
+                });
+            } catch (err) {
+                console.error('[AutoDirector] Manual chat auto-settle failed:', err);
+            }
+        });
+    }
+
+    if (eventTypes.GENERATION_STOPPED) {
+        eventSource.on(eventTypes.GENERATION_STOPPED, () => {
+            _realGenActive = false;
+            _lastReceivedFloor = -1;
+        });
+    }
+
     if (eventTypes.MESSAGE_SENT) {
         eventSource.on(eventTypes.MESSAGE_SENT, async (floorIndex) => {
             const msg = ctx.chat?.[floorIndex];
             if (!msg || !msg.is_user || msg.extra?.ad_auto_user) return;
-            const state = getChatState();
-            if (state.running) {
-                requestStopAutoRun();
+            try {
+                await handleUserManualInterrupt(msg.mes);
+            } catch (err) {
+                console.error('[AutoDirector] Manual interrupt handling error:', err);
             }
         });
     }
@@ -172,12 +224,14 @@ async function bootstrap() {
     }
 
     window.AutoDirector = {
-        version: '1.3.0',
+        version: '1.4.0',
         getSettings,
         saveSettings,
         getChatState,
         saveChatState,
         resetChatState,
+        extractCleanProse,
+        stripEjsTemplates,
         STORY_SCALES,
         PLOT_AXES,
         PLOT_RECIPES,
@@ -193,6 +247,7 @@ async function bootstrap() {
         planChapterOutline,
         planNextEpisode,
         replanFromInterrupt,
+        handleManualChatFloorSettled,
         runSingleSection: (opts = {}) => runSingleSection({ onStoryboardHook: (f) => illustrateFloor(f), ...opts }),
         runSingleBeat: (opts = {}) => runSingleBeat({ onStoryboardHook: (f) => illustrateFloor(f), ...opts }),
         startAutoRunLoop: (opts = {}) => startAutoRunLoop({ onStoryboardHook: (f) => illustrateFloor(f), ...opts }),
@@ -210,7 +265,7 @@ async function bootstrap() {
         toggleDrawer,
     };
 
-    console.log('[AutoDirector] Extension v1.3.0 initialized cleanly.');
+    console.log('[AutoDirector] Extension v1.4.0 initialized cleanly.');
 }
 
 (function init() {

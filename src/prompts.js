@@ -1,4 +1,5 @@
 import { LORE_CATEGORIES } from './constants.js';
+import { enforceSectionBudget } from './text-utils.js';
 
 /**
  * 1. Universal L1 Worldbook Semantic Indexer prompt (Utility tier, batched).
@@ -49,6 +50,7 @@ export function buildVolumeOutlinePrompt({
     framework,
     initialWish,
     charSummary,
+    userPersonaSummary,
     foundationSummary,
     explorationSpotlightText,
     l1CatalogText,
@@ -106,20 +108,21 @@ ${framework.loreHint}
   "ending_and_hooks": "${isShort ? '清晰写明全篇闭环结局、核心伏笔回收与终局余韵' : '清晰写明本卷大高潮落点、阶段性格局定型与留给下一卷的长线引线'}"
 }`;
 
-    const blocks = [
-        `【当前任务】规划${isShort ? '完整中短篇总大纲' : `第 ${volumeNumber} 卷大纲`}（共 ${totalChapters} 章，章节号自第 ${startChapterNumber} 章至第 ${endChapterNumber} 章）。`,
-        initialWish ? `【用户初始方向 / 许愿】\n${initialWish}` : '【用户初始方向】无额外指定，请完全依托世界书底色与六维坐标自主发挥最高水准的原创架构。',
-        userInterruptNote ? `【用户中途全局调整指令】\n${userInterruptNote}` : '',
-        charSummary ? `【角色卡基础设定】\n${charSummary}` : '',
-        foundationSummary ? `【常驻世界观基座】\n${foundationSummary}` : '',
-        previousVolumeOutline ? `【上一卷大纲参考（跨卷衔接）】\n${JSON.stringify(previousVolumeOutline, null, 2)}` : '',
-        memoryChronicle ? `【前情长线纪要（元总结与历史章摘要）】\n${memoryChronicle}` : '',
-        livingDossier ? `【当前活世界档案】\n${livingDossier}` : '【当前活世界档案】全新开篇，尚无历史记录。',
-        explorationSpotlightText ? `【本轮随机探索聚焦池（无指定方向时请优先从中选取核心主舞台/人物/机制种子，再从下方全量目录配齐关联条目）】\n${explorationSpotlightText}` : '',
-        l1CatalogText ? `【世界书 L1 全量目录（完整条目库，供配套组合与精准检索）】\n${l1CatalogText}` : '【世界书目录】当前无额外可选条目，请基于角色卡与前文自由构建。',
-    ].filter(Boolean);
+    const userPrompt = enforceSectionBudget([
+        { priority: 0, text: `【当前任务】规划${isShort ? '完整中短篇总大纲' : `第 ${volumeNumber} 卷大纲`}（共 ${totalChapters} 章，章节号自第 ${startChapterNumber} 章至第 ${endChapterNumber} 章）。` },
+        { priority: 0, text: initialWish ? `【用户初始方向 / 许愿】\n${initialWish}` : '【用户初始方向】无额外指定，请完全依托世界书底色与六维坐标自主发挥最高水准的原创架构。' },
+        { priority: 0, text: userInterruptNote ? `【用户中途全局调整指令】\n${userInterruptNote}` : '' },
+        { priority: 1, minChars: 400, text: userPersonaSummary ? `【主角设定（User Persona）】\n${userPersonaSummary}` : '' },
+        { priority: 1, minChars: 600, text: charSummary ? `【角色卡基础设定】\n${charSummary}` : '' },
+        { priority: 2, minChars: 800, text: foundationSummary ? `【常驻世界观基座】\n${foundationSummary}` : '' },
+        { priority: 3, minChars: 600, text: previousVolumeOutline ? `【上一卷大纲参考（跨卷衔接）】\n${JSON.stringify(previousVolumeOutline, null, 2)}` : '' },
+        { priority: 2, minChars: 600, keepTail: true, text: memoryChronicle ? `【前情长线纪要（元总结与历史章摘要）】\n${memoryChronicle}` : '' },
+        { priority: 0, text: livingDossier ? `【当前活世界档案】\n${livingDossier}` : '【当前活世界档案】全新开篇，尚无历史记录。' },
+        { priority: 1, minChars: 600, text: explorationSpotlightText ? `【本轮随机探索聚焦池（无指定方向时请优先从中选取核心主舞台/人物/机制种子，再从下方全量目录配齐关联条目）】\n${explorationSpotlightText}` : '' },
+        { priority: 2, minChars: 1800, text: l1CatalogText ? `【世界书 L1 全量目录（完整条目库，供配套组合与精准检索）】\n${l1CatalogText}` : '【世界书目录】当前无额外可选条目，请基于角色卡与前文自由构建。' },
+    ], 32000);
 
-    return { system, user: blocks.join('\n\n') };
+    return { system, user: userPrompt };
 }
 
 /**
@@ -135,8 +138,10 @@ export function buildChapterOutlinePrompt({
     volumeOutline,
     roadmapEntry,
     previousChapterHook,
+    recentGameplayLog,
     initialWish,
     charSummary,
+    userPersonaSummary,
     foundationSummary,
     l1CatalogText,
     memoryChronicle,
@@ -153,7 +158,7 @@ export function buildChapterOutlinePrompt({
 1. 精准落地卷纲刻度并严守连续性：扎实完成本卷路线图赋予第 ${chapterNumber} 章的 mission、progression_tier（严格遵守本章在全卷纵深中的防线推进刻度，不越阶透支后续章节的爆发余量）与前章杠杆承接；所有人物的外貌着装、称谓关系、道具归属、心防状态与知情边界严格与【活世界档案】及前情记忆咬合。
 2. 主动策展世界书并实现机制级玩法创新：从【世界书 L1 全量目录】中跨分类精准选调 3～${maxSelectedLore} 条最契合本章的条目 ID（既承接卷级核心主线条目，也主动从全量目录引入新鲜场域、规则、道具或配角；避开无剧情延续必要的冷却条目）。在 lore_fusion_and_innovation 中将所选角色的固有能力体系、职业职责与场域/规则条目深度化合，原创推演出具有明确运作步骤、条件反馈或代价后果的专属玩法机制，超越对静态词条的简单复读与套壳。
 3. 先立戏剧引擎与实时信息矩阵，再切分章节段落：在 tension_and_contrast_design 中明确本章真正的戏剧张力来源——包括严格遵循所选对抗机制的双向筹码与动态反制、各方人物的实时知情矩阵（谁知情、谁伪装、谁在追查或误判），以及表层正经事务与暗面机制并行时的同步错位，赋予对照人物和次要角色真实的行动力与群像存在感。
-4. 规整分节与空间动线层次：将全章切分为 ${targetSections} 个结构清晰、空间舞台与情绪递进有致的叙事节（sections），避免无谓滞留单一封闭空间的平淡二人转。每节在 plot_content 中写透承上启下的具体事件、核心互动与玩法展开、心理或局势转折及本节自然收尾画面，使各节边界清晰互不越界、合为完整一章。
+4. 规整分节、节奏起伏与跨场换装：将全章切分为 ${targetSections} 个结构清晰、空间舞台与气压张力有致的叙事节（在各节间自然拉开蓄压铺垫、博弈拉锯、峰值引爆与余波对照的起伏，避免节节同频拉满或滞留单一封闭空间）。每节在 plot_content 中写透承上启下的具体事件、核心互动与玩法展开、心理或局势转折及本节自然收尾画面；若跨日或切换重大场域（如从夜宴转入次日公干/居家/外勤），在 continuity_notes 中明确角色是否换装及对应着装定位，并顺势照应活档案中临近到期的态势时钟或退居幕后人物的返场/远端渗入。
 5. 职责纯粹与文风引擎联动：导演专注剧情架构、人物调度、情绪基调与信息差设计，不在细纲中下达文体修辞教条。${hasModularStyle ? '请查阅【可选文风模块目录】，按每一节的戏剧氛围为其精准点选 1～3 个 style_modules ID，由文风引擎负责具体描写技法。' : '当前未启用模块化文风，每节的 style_modules 保持空数组 [] 即可。'}
 
 【当前体量与六维执行坐标】
@@ -186,23 +191,31 @@ ${framework.loreHint}
   ]
 }`;
 
-    const blocks = [
-        `【当前任务】撰写第 ${chapterNumber} 章的完整《章细纲》（共 ${targetSections} 节，精选 3～${maxSelectedLore} 条世界书条目）。`,
-        volumeOutline ? `【当前卷 / 全篇大纲】\n${JSON.stringify(volumeOutline, null, 2)}` : '',
-        roadmapEntry ? `【本卷路线图对第 ${chapterNumber} 章的定位与任务】\n${JSON.stringify(roadmapEntry, null, 2)}` : '',
-        previousChapterHook ? `【上一章章末遗留引线】\n${previousChapterHook}` : '',
-        initialWish ? `【用户初始方向 / 许愿】\n${initialWish}` : '',
-        userInterruptNote ? `【用户中途局势干预（必须顺势承接改道）】\n${userInterruptNote}` : '',
-        charSummary ? `【角色卡基础设定】\n${charSummary}` : '',
-        foundationSummary ? `【常驻世界观基座】\n${foundationSummary}` : '',
-        memoryChronicle ? `【前情长线纪要（元总结与历史章摘要）】\n${memoryChronicle}` : '',
-        livingDossier ? `【当前活世界档案（必须严守连贯性）】\n${livingDossier}` : '【当前活世界档案】开篇首章，尚无历史记录。',
-        recentProseExcerpt ? `【最近一楼正文末尾节选（无缝衔接用）】\n${recentProseExcerpt}` : '',
-        l1CatalogText ? `【世界书 L1 全量目录（已去偏洗牌并标注冷却，请精准选调 ID 填入 selected_lore_ids）】\n${l1CatalogText}` : '【世界书目录】当前无额外可选条目。',
-        hasModularStyle ? `【可选文风模块目录（请为每一节按戏剧氛围精选 1~3 个 ID 填入 style_modules）】\n${styleCatalog}` : '',
-    ].filter(Boolean);
+    const recentGameplayText = Array.isArray(recentGameplayLog) && recentGameplayLog.length > 0
+        ? recentGameplayLog
+            .map((g) => `- 第 ${g.chapter} 章《${g.title}》：${g.innovation}`)
+            .join('\n')
+        : '';
 
-    return { system, user: blocks.join('\n\n') };
+    const userPrompt = enforceSectionBudget([
+        { priority: 0, text: `【当前任务】撰写第 ${chapterNumber} 章的完整《章细纲》（共 ${targetSections} 节，精选 3～${maxSelectedLore} 条世界书条目）。` },
+        { priority: 1, minChars: 1200, text: volumeOutline ? `【当前卷 / 全篇大纲】\n${JSON.stringify(volumeOutline, null, 2)}` : '' },
+        { priority: 0, text: roadmapEntry ? `【本卷路线图对第 ${chapterNumber} 章的定位与任务】\n${JSON.stringify(roadmapEntry, null, 2)}` : '' },
+        { priority: 0, text: previousChapterHook ? `【上一章章末遗留引线】\n${previousChapterHook}` : '' },
+        { priority: 1, minChars: 300, text: recentGameplayText ? `【近期已用玩法与舞台备忘（请在本章主动错开核心机制、空间动线与破局套路）】\n${recentGameplayText}` : '' },
+        { priority: 0, text: initialWish ? `【用户初始方向 / 许愿】\n${initialWish}` : '' },
+        { priority: 0, text: userInterruptNote ? `【用户中途局势干预（必须顺势承接改道）】\n${userInterruptNote}` : '' },
+        { priority: 1, minChars: 350, text: userPersonaSummary ? `【主角设定（User Persona）】\n${userPersonaSummary}` : '' },
+        { priority: 1, minChars: 500, text: charSummary ? `【角色卡基础设定】\n${charSummary}` : '' },
+        { priority: 2, minChars: 800, text: foundationSummary ? `【常驻世界观基座】\n${foundationSummary}` : '' },
+        { priority: 2, minChars: 600, keepTail: true, text: memoryChronicle ? `【前情长线纪要（元总结与历史章摘要）】\n${memoryChronicle}` : '' },
+        { priority: 0, text: livingDossier ? `【当前活世界档案（必须严守外貌着装、身心与表里面具、认知边界与态势时钟）】\n${livingDossier}` : '【当前活世界档案】开篇首章，尚无历史记录。' },
+        { priority: 1, minChars: 500, keepTail: true, text: recentProseExcerpt ? `【最近一楼正文末尾节选（无缝衔接用）】\n${recentProseExcerpt}` : '' },
+        { priority: 2, minChars: 1800, text: l1CatalogText ? `【世界书 L1 全量目录（已去偏洗牌并标注冷却，请精准选调 ID 填入 selected_lore_ids）】\n${l1CatalogText}` : '【世界书目录】当前无额外可选条目。' },
+        { priority: 1, minChars: 600, text: hasModularStyle ? `【可选文风模块目录（请为每一节按戏剧氛围精选 1~3 个 ID 填入 style_modules）】\n${styleCatalog}` : '' },
+    ], 34000);
+
+    return { system, user: userPrompt };
 }
 
 /**
@@ -219,6 +232,7 @@ export function buildWriterSectionCard({
     autoRunMode,
     initialWish,
     writerToneAndSanityBlock,
+    steerBackNote,
 }) {
     const modeRule =
         autoRunMode === 'pure_novel'
@@ -238,7 +252,8 @@ export function buildWriterSectionCard({
         `- 时间舞台与在场人物：${section.location_and_cast || ''}`,
         `- 本节细纲：\n${section.plot_content || ''}`,
         section.continuity_notes ? `- 必须严守的连续性细节：${section.continuity_notes}` : '',
-        `- 执笔边界：承接前文将本节细纲饱满写实为完整小说正文（目标 3000～4800 字），角色言行紧扣自身知情边界与性格底色，完整写完本节内容即自然收笔，保持纯粹小说文学文本结尾（不附带任何标签、状态栏或选项列表）。`,
+        steerBackNote ? `- 承接用户插话并自然归轨：用户刚刚介入了「${steerBackNote}」。请以用户言行为真实因果起点自然承接，再借在场人物的主动行动或局势演化顺势引回本节戏剧轨道，不生硬忽略也不彻底抛弃原戏。` : '',
+        `- 执笔边界：承接前文将本节细纲饱满写实为完整小说正文（目标 3000～4800 字），角色言行紧扣自身性格底色、表里面具（公开体面 vs 盲区/独处暗面，回到公开场合自然复位）与知情边界，完整写完本节内容即自然收笔，保持纯粹小说文学文本结尾（不附带任何标签、状态栏或选项列表）。`,
     ].filter((x) => x !== '');
 
     return parts.join('\n');
@@ -252,24 +267,30 @@ export function buildDossierUpdatePrompt({ previousDossier, latestProse, chapter
         system: `你是长篇小说的场记与活世界档案管理员。请根据最新一楼正文，客观增量更新【纯文本活世界档案】。
 
 【严格规范】
-1. 只记录正文已实际发生的客观事实、可见外貌着装变化、关系与称谓演变、道具流转、信息差边界以及人物流露出的独立意图；不编造正文未发生的事，不剧透未来。
-2. 保持极简高密度纯文本格式，总字数严格控制在 1500 字以内；已退场的次要路人及时精简归档，只保留当前活跃及后续仍有牵连的关键人物。
-3. 严格按以下三节输出（不要加代码块或多余寒暄）：
+1. 只记录正文已实际发生的客观事实、可见外貌与着装变化、身心状态与心理防线、表里面具与关系称谓演变、道具流转、信息差边界以及人物流露出的独立意图；不编造正文未发生的事，不剧透未来。
+2. 着装与状态证据门禁：仅当正文明确发生换装、脱卸、破损或沾染时才改动着装；一旦正文写到换装、沐浴或清洗，必须彻底清除旧衣物及已洗去的污渍/凌乱残迹（只保留未消退的体表印记或永久特征），严禁把旧衣服以括号残留在档案中。
+3. 保持清晰高密度纯文本格式，总字数控制在 2000 字以内；一次性路人及时清理，已暂离场但后续仍有牵连的重要角色转入【退居幕后人物简档】各留 1 行。
+4. 严格按以下四节输出（不要加代码块或多余寒暄）：
 
-【世界格局与时间线】
+【世界格局、时间线与态势】
 - 当前时间与地点：...
 - 已发生的不可逆格局变化：...
+- 推进中的倒计时与暗流：（最多 2~3 条，注明客观期限或事件压力及当前进度；无则写无）
 
 【活跃人物活档案】
 - [人物名]（身份/立场）
-  * 外貌与实时着装：发型、服饰、破损/污渍/特殊佩戴物与印记
-  * 身心状态与关系称谓：心理防线阶段、对核心人物的态度与当下称谓
-  * 知情边界（信息差）：已知【……】；不知情【……】
+  * 外貌与实时着装：发型与外貌变化、上装 / 下装 / 内层 / 末梢（鞋袜与特殊佩戴物）、当前破损污渍与体表印记
+  * 身心状态与心理防线：身体实时状态、当前心理防线阶段、隐秘暗面与心底旧印/养成习惯
+  * 关系与表里面具：台前体面姿态（公开 vs 盲区/独处反差）、对核心人物及各在场对象的差异化态度与当下称谓
+  * 知情边界（信息差）：已知【……】；主观误判【……】；不知情【……】
   * 幕后独立意图：当前正在筹划或试图达成的目标
+
+【退居幕后人物简档】
+- [人物名]：离场后状态、与主线关联的筹码/杠杆及独立幕后动向（每人 1 行；无则写无）
 
 【道具与伏笔账本】
 - 关键道具/印记：归属、状态与已展现效果
-- 未回收伏笔：逐条列出并标注埋下章节`,
+- 未回收伏笔：逐条列出并标注埋下章节与预期回响方向`,
         user: `【当前章节进度】${chapterTitle || '未命名'} · 第 ${sectionNumber}/${totalSections} 节
 
 【旧版活世界档案】

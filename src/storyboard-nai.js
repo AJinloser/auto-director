@@ -2,6 +2,7 @@ import { DEFAULT_STORYBOARD_DIRECTOR_PROMPT, DEFAULT_NAI_NEGATIVE } from './cons
 import { getActiveArtStylePreset } from './presets/art-styles.js';
 import { getChatState, getSettings, getSTContext, idbGet, idbPut, saveChatState, simpleHash } from './storage.js';
 import { callLLM, parseJsonFromLLM } from './llm-client.js';
+import { extractCleanProse } from './text-utils.js';
 
 /**
  * Minimal, dependency-free ZIP extractor supporting Stored (method 0) and Deflate (method 8 via browser DecompressionStream).
@@ -381,7 +382,10 @@ export async function planFloorStoryboard(floorIndex) {
         throw new Error(`第 ${floorIndex} 楼无有效正文`);
     }
 
-    const prose = String(msg.mes).trim();
+    const prose = extractCleanProse(msg.mes);
+    if (!prose) {
+        throw new Error(`第 ${floorIndex} 楼清洗后无有效小说正文`);
+    }
     const sb = settings.storyboard || {};
     const activeStyle = getActiveArtStylePreset(sb);
     const systemPrompt = String(sb.directorPrompt || DEFAULT_STORYBOARD_DIRECTOR_PROMPT)
@@ -504,7 +508,7 @@ export async function renderStoryboardPanel(floorIndex, panelId) {
 export async function illustrateFloor(floorIndex, { force = false, renderImages = true, replan = true } = {}) {
     const ctx = getSTContext();
     const state = getChatState();
-    const prose = String(ctx.chat?.[floorIndex]?.mes || '').trim();
+    const prose = extractCleanProse(ctx.chat?.[floorIndex]?.mes || '');
     const currentHash = simpleHash(prose);
 
     let record = state.illustrations?.[floorIndex];

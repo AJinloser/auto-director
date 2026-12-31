@@ -132,6 +132,8 @@ export const DEFAULT_SETTINGS = {
 
     // Auto-Run & Context Control
     autoRunMode: 'pure_novel', // 'pure_novel' | 'auto_user' | 'co_create'
+    manualChatAutoSettle: true,
+    interruptStrategy: 'replan', // 'replan' | 'steer_back'
     targetEpisodes: 1,
     maxAutoTurns: 12,
     workingWindowFloors: 5,
@@ -155,6 +157,7 @@ export const DEFAULT_SETTINGS = {
             mode: 'st_pipeline', // 'st_pipeline' | 'direct_api'
             apiUrl: 'https://openrouter.ai/api/v1',
             apiKey: '',
+            customHeaders: '',
             model: '',
             temperature: 0.9,
             maxTokens: 8192,
@@ -165,6 +168,7 @@ export const DEFAULT_SETTINGS = {
             mode: 'direct_api', // 'st_pipeline' | 'direct_api'
             apiUrl: 'https://api.deepseek.com/v1',
             apiKey: '',
+            customHeaders: '',
             model: 'deepseek-chat',
             temperature: 0.25,
             maxTokens: 3000,
@@ -229,9 +233,15 @@ export function createEmptyChatState() {
         characterVisualDna: {}, // { [charName]: { sex, dna_tags, body_uc } }
         episodeSummaries: [], // [{ episodeNumber, title, startFloor, endFloor, summary, hidden }]
         volumeMetaSummaries: [], // [{ range, summary }]
+        recentGameplayLog: [], // [{ chapter, title, innovation }]
         loreCooldowns: {}, // { [entryKey]: { lastEpisode, useCount } }
+        lastSettledFloor: -1,
+        lastSettledSwipe: -1,
+        lastSettledHash: '',
+        pendingUserSteerNote: '',
         snapshots: {}, // { [`${floorIndex}:${swipeId}`]: snapshotObj }
         illustrations: {}, // { [floorIndex]: { proseHash, stylePresetId, stylePresetName, panels: [...] } }
         lastInjectionDiag: null,
+        callDiagnostics: [], // Last 10 background LLM calls
     };
 }

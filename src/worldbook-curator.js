@@ -2,6 +2,7 @@ import { LORE_CATEGORIES } from './constants.js';
 import { getSettings, getSTContext, idbGet, idbPut, simpleHash } from './storage.js';
 import { callLLM, parseJsonFromLLM } from './llm-client.js';
 import { buildWorldbookIndexPrompt } from './prompts.js';
+import { stripEjsTemplates } from './text-utils.js';
 
 let _wiModule = null;
 async function getWorldInfoModule() {
@@ -80,7 +81,7 @@ export async function loadManagedEntries() {
             if (!data || !data.entries) continue;
             for (const raw of Object.values(data.entries)) {
                 if (!raw || raw.disable) continue;
-                const content = String(raw.content || '').trim();
+                const content = stripEjsTemplates(raw.content);
                 if (!content) continue;
                 const key = makeEntryKey(worldName, raw.uid);
                 if (seen.has(key)) continue;
@@ -108,7 +109,7 @@ export async function loadManagedEntries() {
         for (let i = 0; i < embedded.length; i++) {
             const raw = embedded[i];
             if (!raw || raw.enabled === false) continue;
-            const content = String(raw.content || '').trim();
+            const content = stripEjsTemplates(raw.content);
             if (!content) continue;
             const uid = raw.id ?? i;
             const key = makeEntryKey(wName, uid);

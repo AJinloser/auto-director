@@ -227,7 +227,11 @@ export function captureFloorSnapshot(floorIndex, swipeId = 0) {
         characterVisualDna: structuredClone(state.characterVisualDna || {}),
         episodeSummaries: structuredClone(state.episodeSummaries),
         volumeMetaSummaries: structuredClone(state.volumeMetaSummaries),
+        recentGameplayLog: structuredClone(state.recentGameplayLog || []),
         loreCooldowns: structuredClone(state.loreCooldowns),
+        lastSettledFloor: state.lastSettledFloor ?? -1,
+        lastSettledSwipe: state.lastSettledSwipe ?? -1,
+        lastSettledHash: state.lastSettledHash || '',
     };
     const keys = Object.keys(state.snapshots);
     if (keys.length > 60) {
@@ -263,7 +267,11 @@ export function restoreFloorSnapshot(floorIndex, swipeId = 0) {
     state.characterVisualDna = structuredClone(snap.characterVisualDna || {});
     state.episodeSummaries = structuredClone(snap.episodeSummaries);
     state.volumeMetaSummaries = structuredClone(snap.volumeMetaSummaries);
+    state.recentGameplayLog = structuredClone(snap.recentGameplayLog || []);
     state.loreCooldowns = structuredClone(snap.loreCooldowns);
+    state.lastSettledFloor = snap.lastSettledFloor ?? -1;
+    state.lastSettledSwipe = snap.lastSettledSwipe ?? -1;
+    state.lastSettledHash = snap.lastSettledHash || '';
     return true;
 }
 

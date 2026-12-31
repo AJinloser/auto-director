@@ -8,6 +8,7 @@ import {
 } from './storage.js';
 import {
     getCachedWorldbookView,
+    getRenderedPromptBlocks,
     onStatusChange,
     planChapterOutline,
     planVolumeOutline,
@@ -55,8 +56,10 @@ import {
 } from './plot-framework.js';
 
 let _drawerEl = null;
+let _fabEl = null;
 let _activeTab = 'director';
 let _statusText = '就绪';
+let _statusPhase = 'idle';
 
 function esc(s) {
     return String(s ?? '')
@@ -66,17 +69,91 @@ function esc(s) {
         .replace(/"/g, '&quot;');
 }
 
+function updateFabCapsule() {
+    if (!_fabEl) return;
+    let state;
+    try {
+        state = getChatState();
+    } catch {
+        return;
+    }
+    const ep = state?.currentEpisode;
+    const isBusy = Boolean(state?.running) || ['indexing', 'planning', 'planning_volume', 'writing', 'settling', 'summarizing', 'meta_summarizing', 'illustrating'].includes(_statusPhase);
+    const phaseMap = {
+        indexing: '索引中',
+        planning: '策划中',
+        planning_volume: '卷纲中',
+        writing: '执笔中',
+        settling: '记档中',
+        summarizing: '摘要中',
+        meta_summarizing: '折叠中',
+        illustrating: '出图中',
+        retrying: '重试中',
+    };
+    const chapPart = ep ? `第${ep.number || 1}章 ${Math.min((ep.sectionIndex || 0) + (ep.completed ? 0 : 1), ep.sections?.length || 1)}/${ep.sections?.length || 1}节` : '导演';
+    const stateLabel = phaseMap[_statusPhase] || (state?.running ? '连载中' : '就绪');
+
+    _fabEl.classList.toggle('is-busy', isBusy);
+    _fabEl.innerHTML = `
+        <span class="ad-fab-dot"></span>
+        <span class="ad-fab-text">🎬 ${esc(chapPart)} · ${esc(stateLabel)}</span>
+        ${state?.running ? '<button type="button" class="ad-fab-stop" title="暂停连载">⏹</button>' : ''}
+    `;
+    _fabEl.querySelector('.ad-fab-stop')?.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        requestStopAutoRun();
+    });
+}
+
+function makeFabDraggable(el) {
+    let dragging = false;
+    let moved = false;
+    let startX = 0;
+    let startY = 0;
+    let origRight = 16;
+    let origBottom = 76;
+
+    el.addEventListener('pointerdown', (e) => {
+        if (e.target.closest('.ad-fab-stop')) return;
+        dragging = true;
+        moved = false;
+        startX = e.clientX;
+        startY = e.clientY;
+        const rect = el.getBoundingClientRect();
+        origRight = Math.max(8, window.innerWidth - rect.right);
+        origBottom = Math.max(8, window.innerHeight - rect.bottom);
+        el.setPointerCapture?.(e.pointerId);
+    });
+    el.addEventListener('pointermove', (e) => {
+        if (!dragging) return;
+        const dx = e.clientX - startX;
+        const dy = e.clientY - startY;
+        if (Math.abs(dx) > 4 || Math.abs(dy) > 4) moved = true;
+        if (!moved) return;
+        const nextRight = Math.max(8, Math.min(window.innerWidth - el.offsetWidth - 8, origRight - dx));
+        const nextBottom = Math.max(8, Math.min(window.innerHeight - el.offsetHeight - 8, origBottom - dy));
+        el.style.right = `${nextRight}px`;
+        el.style.bottom = `${nextBottom}px`;
+    });
+    el.addEventListener('pointerup', () => {
+        if (!dragging) return;
+        dragging = false;
+        if (!moved) toggleDrawer();
+    });
+}
+
 export function initAutoDirectorUI() {
     if (document.getElementById('ad-drawer-root')) return;
 
-    const toggleBtn = document.createElement('button');
-    toggleBtn.id = 'ad-fab-btn';
-    toggleBtn.type = 'button';
-    toggleBtn.className = 'ad-fab-btn';
-    toggleBtn.title = '打开 AutoDirector 全自动叙事导演控制台';
-    toggleBtn.innerHTML = '🎬 导演';
-    toggleBtn.addEventListener('click', toggleDrawer);
-    document.body.appendChild(toggleBtn);
+    const fab = document.createElement('div');
+    fab.id = 'ad-fab-btn';
+    fab.className = 'ad-fab-btn';
+    fab.setAttribute('role', 'button');
+    fab.title = '点击展开/收起 AutoDirector 控制台（可拖动）';
+    document.body.appendChild(fab);
+    _fabEl = fab;
+    makeFabDraggable(fab);
+    updateFabCapsule();
 
     _drawerEl = document.createElement('div');
     _drawerEl.id = 'ad-drawer-root';
@@ -84,9 +161,11 @@ export function initAutoDirectorUI() {
     document.body.appendChild(_drawerEl);
 
     onStatusChange((st) => {
+        _statusPhase = st.phase || 'idle';
         _statusText = st.message || st.phase || '就绪';
         const badge = _drawerEl?.querySelector('.ad-status-bar');
         if (badge) badge.textContent = _statusText;
+        updateFabCapsule();
         if (['planned', 'episode_done', 'idle', 'stopped'].includes(st.phase) && !_drawerEl.classList.contains('ad-hidden')) {
             renderDrawer();
         }
@@ -172,6 +251,7 @@ export async function renderDrawer() {
     else if (_activeTab === 'style') renderStyleTab(body, settings);
     else if (_activeTab === 'storyboard') renderStoryboardTab(body, settings, state);
     else if (_activeTab === 'models') renderModelsTab(body, settings, state);
+    updateFabCapsule();
 }
 
 function renderDirectorTab(el, settings, state) {
@@ -275,6 +355,15 @@ function renderDirectorTab(el, settings, state) {
                 <label>每章分节 <input id="ad-sec-num" type="number" min="2" max="8" value="${settings.targetSectionsPerChapter}" class="ad-num" /></label>
                 <label>连载章数 <input id="ad-ep-num" type="number" min="1" max="20" value="${settings.targetEpisodes}" class="ad-num" /></label>
             </div>
+            <div class="ad-row">
+                <label class="ad-switch-inline"><input type="checkbox" id="ad-manual-settle" ${settings.manualChatAutoSettle !== false ? 'checked' : ''} /> 手聊回复自动更新活档案</label>
+                <label>中途插话策略
+                    <select id="ad-interrupt-strategy" class="ad-select">
+                        <option value="replan" ${settings.interruptStrategy !== 'steer_back' ? 'selected' : ''}>顺势改道（重算后续细纲）</option>
+                        <option value="steer_back" ${settings.interruptStrategy === 'steer_back' ? 'selected' : ''}>自然拉回（保留原纲顺势引导）</option>
+                    </select>
+                </label>
+            </div>
 
             <div class="ad-btn-group">
                 <button type="button" class="ad-btn primary" id="ad-btn-autorun">${state.running ? '连载中...' : '▶ 一键全自动连载'}</button>
@@ -356,6 +445,14 @@ function renderDirectorTab(el, settings, state) {
     });
     el.querySelector('#ad-ep-num')?.addEventListener('change', (e) => {
         settings.targetEpisodes = Math.max(1, Math.min(20, Number(e.target.value) || 1));
+        saveSettings();
+    });
+    el.querySelector('#ad-manual-settle')?.addEventListener('change', (e) => {
+        settings.manualChatAutoSettle = e.target.checked;
+        saveSettings();
+    });
+    el.querySelector('#ad-interrupt-strategy')?.addEventListener('change', (e) => {
+        settings.interruptStrategy = e.target.value;
         saveSettings();
     });
 
@@ -876,6 +973,10 @@ function renderModelsTab(el, settings, state) {
     const f = settings.models.frontier;
     const u = settings.models.utility;
     const diag = state.lastInjectionDiag;
+    const traces = Array.isArray(state.callDiagnostics) ? state.callDiagnostics : [];
+    const blocks = getRenderedPromptBlocks();
+    const staticPreview = [blocks.lore, blocks.memory, blocks.staticStyle].filter(Boolean).join('\n\n');
+    const dynamicPreview = [blocks.dynamicStyle, blocks.director].filter(Boolean).join('\n\n');
 
     el.innerHTML = `
         <div class="ad-section">
@@ -891,6 +992,8 @@ function renderModelsTab(el, settings, state) {
             ${f.mode === 'direct_api' ? `
             <label class="ad-label">API URL</label><input id="ad-f-url" class="ad-input" value="${esc(f.apiUrl)}" />
             <label class="ad-label">API Key</label><input id="ad-f-key" type="password" class="ad-input" value="${esc(f.apiKey)}" />` : ''}
+            <label class="ad-label">自定义请求头（可选，支持每行 <code>Key: Value</code> 或 JSON 对象）</label>
+            <textarea id="ad-f-headers" class="ad-textarea" rows="2" placeholder="例：X-Title: AutoDirector">${esc(f.customHeaders || '')}</textarea>
         </div>
         <div class="ad-section">
             <h4>轻量工具档（索引建库 / 活档案更新 / 记忆摘要）</h4>
@@ -901,15 +1004,34 @@ function renderModelsTab(el, settings, state) {
             <label class="ad-label">API URL</label><input id="ad-u-url" class="ad-input" value="${esc(u.apiUrl)}" />
             <label class="ad-label">API Key（留空则自动复用创意核心档）</label><input id="ad-u-key" type="password" class="ad-input" value="${esc(u.apiKey)}" />
             <label class="ad-label">模型名</label><input id="ad-u-model" class="ad-input" value="${esc(u.model)}" />
+            <label class="ad-label">自定义请求头（可选，支持每行 <code>Key: Value</code> 或 JSON 对象）</label>
+            <textarea id="ad-u-headers" class="ad-textarea" rows="2" placeholder="留空即不附加">${esc(u.customHeaders || '')}</textarea>
         </div>
         <div class="ad-section">
-            <h4>主流预设兼容与注入诊断</h4>
+            <h4>主流预设兼容与 Prompt 诊断</h4>
             <div class="ad-row">
                 <label>静态层角色 <select id="ad-s-role" class="ad-select"><option value="system" ${settings.staticRole === 'system' ? 'selected' : ''}>system</option><option value="user" ${settings.staticRole === 'user' ? 'selected' : ''}>user</option></select></label>
                 <label>@D0动态层角色 <select id="ad-d-role" class="ad-select"><option value="user" ${settings.dynamicRole === 'user' ? 'selected' : ''}>user</option><option value="system" ${settings.dynamicRole === 'system' ? 'selected' : ''}>system</option></select></label>
             </div>
             <p class="ad-small">可用进阶自定义宏槽位：<code>{{ad_lore}}</code> <code>{{ad_memory}}</code> <code>{{ad_style}}</code> <code>{{ad_director}}</code></p>
-            <pre class="ad-pre">${esc(diag ? JSON.stringify(diag, null, 2) : '尚未触发正文注入诊断')}</pre>
+            <details class="ad-details">
+                <summary class="ad-details-sum"><span>Prompt 注入预览（静态 ${staticPreview.length} 字 ｜ @D0动态 ${dynamicPreview.length} 字）</span></summary>
+                <div class="ad-subblock">
+                    <div class="ad-label">静态前缀层（世界书 + 记忆 + 常驻文风）</div>
+                    <pre class="ad-pre">${esc(staticPreview ? staticPreview.slice(0, 4000) + (staticPreview.length > 4000 ? '\n...(预览截断)' : '') : '（空）')}</pre>
+                    <div class="ad-label">@D0 动态层（本节文风模块 + 活档案 + 本节任务卡）</div>
+                    <pre class="ad-pre">${esc(dynamicPreview ? dynamicPreview.slice(0, 4000) + (dynamicPreview.length > 4000 ? '\n...(预览截断)' : '') : '（空）')}</pre>
+                </div>
+            </details>
+            <details class="ad-details">
+                <summary class="ad-details-sum"><span>后台调用记录（最近 ${traces.length} 条）与落点诊断</span></summary>
+                <div class="ad-subblock">
+                    ${traces.length
+                        ? traces.map((t) => `<div class="ad-small">• [${esc(t.slot)}/${esc(t.mode)}] ${esc(t.model || '主模型')} — ${t.ok ? `✅ ${t.ms}ms (${t.outChars}字)` : `❌ ${t.ms}ms · ${esc(t.error)}`}</div>`).join('')
+                        : '<div class="ad-empty">暂无后台调用记录</div>'}
+                    <pre class="ad-pre">${esc(diag ? JSON.stringify(diag, null, 2) : '尚未触发正文注入诊断')}</pre>
+                </div>
+            </details>
         </div>
     `;
 
@@ -918,10 +1040,12 @@ function renderModelsTab(el, settings, state) {
     el.querySelector('#ad-f-model')?.addEventListener('change', (e) => { f.model = e.target.value; saveSettings(); });
     el.querySelector('#ad-f-url')?.addEventListener('change', (e) => { f.apiUrl = e.target.value; saveSettings(); });
     el.querySelector('#ad-f-key')?.addEventListener('change', (e) => { f.apiKey = e.target.value; saveSettings(); });
+    el.querySelector('#ad-f-headers')?.addEventListener('change', (e) => { f.customHeaders = e.target.value; saveSettings(); });
     el.querySelector('#ad-u-mode')?.addEventListener('change', (e) => { u.mode = e.target.value; saveSettings(); renderDrawer(); });
     el.querySelector('#ad-u-url')?.addEventListener('change', (e) => { u.apiUrl = e.target.value; saveSettings(); });
     el.querySelector('#ad-u-key')?.addEventListener('change', (e) => { u.apiKey = e.target.value; saveSettings(); });
     el.querySelector('#ad-u-model')?.addEventListener('change', (e) => { u.model = e.target.value; saveSettings(); });
+    el.querySelector('#ad-u-headers')?.addEventListener('change', (e) => { u.customHeaders = e.target.value; saveSettings(); });
     el.querySelector('#ad-s-role')?.addEventListener('change', (e) => { settings.staticRole = e.target.value; saveSettings(); });
     el.querySelector('#ad-d-role')?.addEventListener('change', (e) => { settings.dynamicRole = e.target.value; saveSettings(); });
 }

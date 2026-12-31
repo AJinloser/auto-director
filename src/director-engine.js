@@ -5,8 +5,10 @@ import {
     getSTContext,
     saveChatState,
     saveSettings,
+    simpleHash,
 } from './storage.js';
 import { callLLM, detectRefusalOrTruncation, parseJsonFromLLM } from './llm-client.js';
+import { extractCleanProse } from './text-utils.js';
 import {
     buildExplorationSpotlightText,
     buildStaticLorePrompt,
@@ -33,7 +35,13 @@ import { composePlotFramework } from './plot-framework.js';
 
 let _cachedWorldbookView = null;
 let _autoRunStopRequested = false;
+let _internalSectionRunning = false;
+let _manualSettling = false;
 let _statusListeners = new Set();
+
+export function isInternalSectionRunning() {
+    return _internalSectionRunning;
+}
 
 export function onStatusChange(fn) {
     _statusListeners.add(fn);
@@ -87,12 +95,23 @@ function collectCharacterAndFoundationContext(wbView) {
         char?.scenario ? `初始情景：${String(char.scenario).slice(0, 600)}` : '',
     ].filter(Boolean).join('\n');
 
+    const userName = String(ctx.name1 || '').trim();
+    const personaDesc = String(
+        ctx.powerUserSettings?.persona_description ||
+        ctx.persona_description ||
+        '',
+    ).trim();
+    const userPersonaSummary = [
+        userName ? `主角名称：${userName}` : '',
+        personaDesc ? `主角人设描述：${personaDesc.slice(0, 1000)}` : '',
+    ].filter(Boolean).join('\n');
+
     const foundationSummary = (wbView.foundationEntries || [])
         .map(({ entry, rec }) => `【${rec?.title || entry.comment}】${entry.content.slice(0, 900)}`)
         .join('\n\n')
         .slice(0, 3200);
 
-    return { charSummary, foundationSummary };
+    return { charSummary, userPersonaSummary, foundationSummary };
 }
 
 function resolveLoreIdList(rawIds, wbView, limit) {
@@ -175,6 +194,7 @@ export function getRenderedPromptBlocks() {
             autoRunMode: settings.autoRunMode,
             initialWish: state.initialWish,
             writerToneAndSanityBlock: fw.writerToneAndSanityBlock,
+            steerBackNote: settings.interruptStrategy === 'steer_back' ? state.pendingUserSteerNote : '',
         });
     } else if (state.livingDossier) {
         directorBlock = `### 【AutoDirector 实时活世界档案】\n${state.livingDossier}`;
@@ -266,7 +286,7 @@ export async function planVolumeOutline({ overrides = {}, userInterruptNote = ''
 
     emitStatus({ phase: 'indexing', message: '正在检查/构建世界书 L1 语义索引...' });
     const wbView = await refreshWorldbookView(false, onProgress);
-    const { charSummary, foundationSummary } = collectCharacterAndFoundationContext(wbView);
+    const { charSummary, userPersonaSummary, foundationSummary } = collectCharacterAndFoundationContext(wbView);
 
     const nextVolNum = (state.volumeNumber || 0) + 1;
     const startChapterNum = (state.episodeNumber || 0) + 1;
@@ -294,6 +314,7 @@ export async function planVolumeOutline({ overrides = {}, userInterruptNote = ''
         framework,
         initialWish: state.initialWish,
         charSummary,
+        userPersonaSummary,
         foundationSummary,
         explorationSpotlightText,
         l1CatalogText: shuffledCatalogText,
@@ -406,13 +427,13 @@ export async function planChapterOutline({
 
     emitStatus({ phase: 'indexing', message: '正在刷新世界书 L1 目录与冷却状态...' });
     const wbView = await refreshWorldbookView(false, onProgress);
-    const { charSummary, foundationSummary } = collectCharacterAndFoundationContext(wbView);
+    const { charSummary, userPersonaSummary, foundationSummary } = collectCharacterAndFoundationContext(wbView);
 
     const visibleMsgs = (ctx.chat || []).filter((m) => m && !m.is_system && String(m.mes || '').trim());
     // When starting Chapter 1 on a fresh chat containing only the card's default greeting (1 message),
     // do not force the Chapter Outline to lock onto the greeting's default scene if the Volume Outline chose another stage.
     const lastMsg = (nextEpNum === 1 && visibleMsgs.length <= 1) ? null : visibleMsgs[visibleMsgs.length - 1];
-    const recentProseExcerpt = lastMsg ? String(lastMsg.mes).slice(-1400) : '';
+    const recentProseExcerpt = lastMsg ? extractCleanProse(lastMsg.mes).slice(-1400) : '';
 
     const shuffledCatalogText = formatCuratedCatalogText({
         curatedEntries: wbView.curatedEntries,
@@ -437,8 +458,10 @@ export async function planChapterOutline({
         volumeOutline: vol,
         roadmapEntry,
         previousChapterHook,
+        recentGameplayLog: (state.recentGameplayLog || []).slice(-3),
         initialWish: state.initialWish,
         charSummary,
+        userPersonaSummary,
         foundationSummary,
         l1CatalogText: shuffledCatalogText,
         memoryChronicle: buildMemoryChroniclePrompt(state),
@@ -474,6 +497,15 @@ export async function planChapterOutline({
     }
 
     state.episodeNumber = nextEpNum;
+    state.pendingUserSteerNote = '';
+    if (!Array.isArray(state.recentGameplayLog)) state.recentGameplayLog = [];
+    const innovationSummary = String(parsed.lore_fusion_and_innovation || parsed.chapter_summary || '').trim().slice(0, 120);
+    if (innovationSummary) {
+        state.recentGameplayLog = [
+            ...state.recentGameplayLog.filter((g) => g.chapter !== nextEpNum),
+            { chapter: nextEpNum, title: String(parsed.chapter_title || `第 ${nextEpNum} 章`), innovation: innovationSummary },
+        ].slice(-4);
+    }
     state.currentEpisode = {
         number: nextEpNum,
         volumeNumber: state.volumeNumber || 1,
@@ -531,18 +563,47 @@ export async function replanFromInterrupt(userText, { replanVolume = false } = {
 }
 
 /**
+ * Handle a manual user message sent during an active chapter.
+ * Respects `settings.interruptStrategy`: 'replan' vs 'steer_back'.
+ */
+export async function handleUserManualInterrupt(userText) {
+    const settings = getSettings();
+    const state = getChatState();
+    const clean = String(userText || '').trim();
+    const wasRunning = Boolean(state.running);
+    if (wasRunning) {
+        requestStopAutoRun();
+    }
+    if (!clean) return;
+    const ep = state.currentEpisode;
+    if (!ep || ep.completed) return;
+
+    if (settings.interruptStrategy === 'steer_back') {
+        state.pendingUserSteerNote = clean.slice(0, 180);
+        await saveChatState();
+    } else if (wasRunning) {
+        state.pendingUserSteerNote = '';
+        await replanFromInterrupt(clean);
+    }
+}
+
+/**
  * Update Living Text Dossier from the latest generated floor (Utility tier).
+ * Cleans CoT/status tags first so only real story prose enters the dossier.
  */
 export async function updateLivingDossierFromFloor(floorIndex) {
     const ctx = getSTContext();
     const state = getChatState();
     const msg = ctx.chat?.[floorIndex];
-    if (!msg || msg.is_user || !String(msg.mes || '').trim()) return state.livingDossier;
+    if (!msg || msg.is_user) return state.livingDossier;
+
+    const cleanProse = extractCleanProse(msg.mes);
+    if (!cleanProse) return state.livingDossier;
 
     const ep = state.currentEpisode;
     const prompt = buildDossierUpdatePrompt({
         previousDossier: state.livingDossier,
-        latestProse: String(msg.mes).trim(),
+        latestProse: cleanProse,
         chapterTitle: ep?.chapter_title || '',
         sectionNumber: (ep?.sectionIndex ?? 0) + 1,
         totalSections: ep?.sections?.length || 1,
@@ -563,8 +624,69 @@ export async function updateLivingDossierFromFloor(floorIndex) {
             state.livingDossier = trimmed.slice(0, cut > 1800 ? cut : 2800).trim();
         }
     }
+    state.lastSettledFloor = floorIndex;
+    state.lastSettledSwipe = msg.swipe_id || 0;
+    state.lastSettledHash = simpleHash(cleanProse);
     await saveChatState(true);
     return state.livingDossier;
+}
+
+/**
+ * Automatic settlement for manual chat turns (outside AutoDirector's runSingleSection).
+ * Guarded by triple idempotency lock (floorIndex, swipeId, cleanProseHash) so preset switch,
+ * regex refresh, or DOM re-render never double-triggers background calls.
+ */
+export async function handleManualChatFloorSettled(floorIndex, { onStoryboardHook = null } = {}) {
+    const settings = getSettings();
+    if (!settings.enabled || !settings.manualChatAutoSettle) return { settled: false, reason: 'disabled' };
+    if (_internalSectionRunning || _manualSettling) return { settled: false, reason: 'busy' };
+
+    const ctx = getSTContext();
+    const msg = ctx.chat?.[floorIndex];
+    if (!msg || msg.is_user || msg.is_system) return { settled: false, reason: 'not_assistant' };
+
+    const cleanProse = extractCleanProse(msg.mes);
+    if (cleanProse.length < 60) return { settled: false, reason: 'too_short' };
+
+    const state = getChatState();
+    const swipeId = msg.swipe_id || 0;
+    const proseHash = simpleHash(cleanProse);
+    if (state.lastSettledFloor === floorIndex && state.lastSettledSwipe === swipeId && state.lastSettledHash === proseHash) {
+        return { settled: false, reason: 'idempotent_skip' };
+    }
+
+    _manualSettling = true;
+    try {
+        await updateLivingDossierFromFloor(floorIndex);
+        if (state.pendingUserSteerNote) {
+            state.pendingUserSteerNote = '';
+        }
+
+        const ep = state.currentEpisode;
+        if (ep && !ep.completed && Array.isArray(ep.sections) && ep.sectionIndex < ep.sections.length) {
+            ep.sectionIndex += 1;
+            if (ep.sectionIndex >= ep.sections.length) {
+                await finalizeEpisodeAndFoldMemory();
+            }
+        }
+
+        if (settings.storyboard?.enabled && settings.storyboard?.autoTriggerAfterBeat && typeof onStoryboardHook === 'function') {
+            try {
+                emitStatus({ phase: 'illustrating', message: `正在为第 ${floorIndex} 楼生成多分镜与 NovelAI v5 配图...` });
+                await onStoryboardHook(floorIndex);
+            } catch (err) {
+                console.error('[AutoDirector] Manual-turn storyboard failed:', err);
+                emitStatus({ phase: 'warn', message: `第 ${floorIndex} 楼生图失败（已保留正文）：${err.message}` });
+            }
+        }
+
+        captureFloorSnapshot(floorIndex, swipeId);
+        await saveChatState(true);
+        emitStatus({ phase: 'idle', message: `已自动结算第 ${floorIndex} 楼活档案` });
+        return { settled: true, floorIndex, proseHash };
+    } finally {
+        _manualSettling = false;
+    }
 }
 
 /**
@@ -582,8 +704,9 @@ export async function finalizeEpisodeAndFoldMemory() {
     const floorTexts = [];
     for (let i = startFloor; i <= endFloor; i++) {
         const m = ctx.chat?.[i];
-        if (m && !m.is_user && String(m.mes || '').trim()) {
-            floorTexts.push(String(m.mes).trim());
+        if (m && !m.is_user) {
+            const cleaned = extractCleanProse(m.mes);
+            if (cleaned) floorTexts.push(cleaned);
         }
     }
 
@@ -780,87 +903,97 @@ export async function runSingleSection({ onProgress = null, onStoryboardHook = n
     const settings = getSettings();
     const state = getChatState();
 
-    if (!state.currentEpisode || state.currentEpisode.completed || state.currentEpisode.sectionIndex >= state.currentEpisode.sections.length) {
-        await planChapterOutline({ onProgress });
-    }
+    _internalSectionRunning = true;
+    try {
+        if (!state.currentEpisode || state.currentEpisode.completed || state.currentEpisode.sectionIndex >= state.currentEpisode.sections.length) {
+            await planChapterOutline({ onProgress });
+        }
 
-    const ep = state.currentEpisode;
-    const secIdx = ep.sectionIndex;
-    const section = ep.sections[secIdx];
-    const autoUserText = settings.autoRunMode === 'auto_user' ? buildAutoUserActionFallback(section) : null;
+        const ep = state.currentEpisode;
+        const secIdx = ep.sectionIndex;
+        const section = ep.sections[secIdx];
+        const autoUserText = settings.autoRunMode === 'auto_user' ? buildAutoUserActionFallback(section) : null;
 
-    emitStatus({
-        phase: 'writing',
-        message: `正在执笔《${ep.chapter_title}》第 ${secIdx + 1}/${ep.sections.length} 节：${section.section_title}...`,
-        section,
-    });
-
-    let floorIndex = -1;
-    let message = null;
-    const maxAttempts = 1 + Math.max(0, Number(settings.maxRetriesOnRefusal || 1));
-
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-        const res = await triggerSingleWriterFloor(attempt === 1 ? autoUserText : null);
-        floorIndex = res.floorIndex;
-        message = res.message;
-
-        const check = detectRefusalOrTruncation(message.mes, {
-            minChars: Number(settings.minProseChars || 600),
+        emitStatus({
+            phase: 'writing',
+            message: `正在执笔《${ep.chapter_title}》第 ${secIdx + 1}/${ep.sections.length} 节：${section.section_title}...`,
+            section,
         });
-        if (!check.refused && !check.truncated) {
-            break;
-        }
-        if (attempt < maxAttempts) {
-            emitStatus({
-                phase: 'retrying',
-                message: `第 ${floorIndex} 楼检测到异常（${check.reason}），删除该楼并重试 (${attempt}/${maxAttempts})...`,
+
+        let floorIndex = -1;
+        let message = null;
+        const maxAttempts = 1 + Math.max(0, Number(settings.maxRetriesOnRefusal || 1));
+
+        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+            const res = await triggerSingleWriterFloor(attempt === 1 ? autoUserText : null);
+            floorIndex = res.floorIndex;
+            message = res.message;
+
+            const check = detectRefusalOrTruncation(extractCleanProse(message.mes), {
+                minChars: Number(settings.minProseChars || 600),
             });
-            const ctx = getSTContext();
-            if (typeof ctx.deleteLastMessage === 'function') {
-                await ctx.deleteLastMessage();
-            } else {
-                ctx.chat.pop();
+            if (!check.refused && !check.truncated) {
+                break;
             }
+            if (attempt < maxAttempts) {
+                emitStatus({
+                    phase: 'retrying',
+                    message: `第 ${floorIndex} 楼检测到异常（${check.reason}），删除该楼并重试 (${attempt}/${maxAttempts})...`,
+                });
+                const ctx = getSTContext();
+                if (typeof ctx.deleteLastMessage === 'function') {
+                    await ctx.deleteLastMessage();
+                } else {
+                    ctx.chat.pop();
+                }
+            } else {
+                throw new Error(`第 ${floorIndex} 楼执笔未通过质量门禁（${check.reason}）。如触发破甲失败/截断，请检查破甲插件挡位或模型配置。`);
+            }
+        }
+
+        state.turnCount = (state.turnCount || 0) + 1;
+        state.pendingUserSteerNote = '';
+
+        const interval = Math.max(1, Number(settings.dossierUpdateInterval || 1));
+        const isLastSection = secIdx >= ep.sections.length - 1;
+        if (isLastSection || state.turnCount % interval === 0) {
+            await updateLivingDossierFromFloor(floorIndex);
         } else {
-            throw new Error(`第 ${floorIndex} 楼执笔未通过质量门禁（${check.reason}）。如触发破甲失败/截断，请检查破甲插件挡位或模型配置。`);
+            state.lastSettledFloor = floorIndex;
+            state.lastSettledSwipe = message?.swipe_id || 0;
+            state.lastSettledHash = simpleHash(extractCleanProse(message?.mes || ''));
         }
-    }
 
-    state.turnCount = (state.turnCount || 0) + 1;
-
-    const interval = Math.max(1, Number(settings.dossierUpdateInterval || 1));
-    const isLastSection = secIdx >= ep.sections.length - 1;
-    if (isLastSection || state.turnCount % interval === 0) {
-        await updateLivingDossierFromFloor(floorIndex);
-    }
-
-    if (settings.storyboard?.enabled && settings.storyboard?.autoTriggerAfterBeat && typeof onStoryboardHook === 'function') {
-        try {
-            emitStatus({ phase: 'illustrating', message: `正在为第 ${floorIndex} 楼生成多分镜与 NovelAI v5 配图...` });
-            await onStoryboardHook(floorIndex);
-        } catch (err) {
-            console.error('[AutoDirector] Auto storyboard failed:', err);
-            emitStatus({ phase: 'warn', message: `第 ${floorIndex} 楼生图失败（已保留正文）：${err.message}` });
+        if (settings.storyboard?.enabled && settings.storyboard?.autoTriggerAfterBeat && typeof onStoryboardHook === 'function') {
+            try {
+                emitStatus({ phase: 'illustrating', message: `正在为第 ${floorIndex} 楼生成多分镜与 NovelAI v5 配图...` });
+                await onStoryboardHook(floorIndex);
+            } catch (err) {
+                console.error('[AutoDirector] Auto storyboard failed:', err);
+                emitStatus({ phase: 'warn', message: `第 ${floorIndex} 楼生图失败（已保留正文）：${err.message}` });
+            }
         }
+
+        ep.sectionIndex = secIdx + 1;
+        let episodeSummary = null;
+        if (ep.sectionIndex >= ep.sections.length) {
+            episodeSummary = await finalizeEpisodeAndFoldMemory();
+        }
+
+        captureFloorSnapshot(floorIndex, message?.swipe_id || 0);
+        await saveChatState(true);
+
+        return {
+            floorIndex,
+            proseLength: extractCleanProse(message?.mes || '').length,
+            sectionNumber: secIdx + 1,
+            totalSections: ep.sections.length,
+            episodeCompleted: ep.completed,
+            episodeSummary,
+        };
+    } finally {
+        _internalSectionRunning = false;
     }
-
-    ep.sectionIndex = secIdx + 1;
-    let episodeSummary = null;
-    if (ep.sectionIndex >= ep.sections.length) {
-        episodeSummary = await finalizeEpisodeAndFoldMemory();
-    }
-
-    captureFloorSnapshot(floorIndex, message?.swipe_id || 0);
-    await saveChatState(true);
-
-    return {
-        floorIndex,
-        proseLength: String(message?.mes || '').length,
-        sectionNumber: secIdx + 1,
-        totalSections: ep.sections.length,
-        episodeCompleted: ep.completed,
-        episodeSummary,
-    };
 }
 
 // Backward-compatible alias

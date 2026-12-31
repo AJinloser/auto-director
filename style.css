@@ -3,21 +3,50 @@
     right: 16px;
     bottom: 76px;
     z-index: 9990;
-    padding: 8px 14px;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 7px 13px;
     border-radius: 999px;
     border: 1px solid rgba(255, 255, 255, 0.22);
     background: linear-gradient(135deg, #2b2f45, #1b1e2e);
     color: #f3f5ff;
-    font-size: 13px;
+    font-size: 12px;
     font-weight: 600;
     cursor: pointer;
+    user-select: none;
+    touch-action: none;
     box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
-    transition: transform 0.15s ease, box-shadow 0.15s ease;
+    transition: box-shadow 0.15s ease, border-color 0.15s ease;
 }
 
 .ad-fab-btn:hover {
-    transform: translateY(-1px);
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+    border-color: rgba(130, 165, 255, 0.55);
+}
+
+.ad-fab-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #38b87c;
+    flex-shrink: 0;
+}
+
+.ad-fab-btn.is-busy .ad-fab-dot {
+    background: #f5b642;
+    box-shadow: 0 0 8px #f5b642;
+}
+
+.ad-fab-stop {
+    margin-left: 2px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 110, 120, 0.55);
+    background: rgba(165, 42, 58, 0.85);
+    color: #fff;
+    font-size: 11px;
+    cursor: pointer;
 }
 
 .ad-drawer {
